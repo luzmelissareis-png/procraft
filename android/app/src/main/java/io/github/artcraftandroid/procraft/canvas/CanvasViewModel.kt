@@ -287,12 +287,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     private var otherColour = floatArrayOf(0f, 0f, 0f)
 
+    /** The colour history as last written to the preferences: each colour 0xRRGGBB in hex, newest first, commas between. */
+    private var keptHistory = ""
+
     init {
         // the colours as they were last left
         hue = interfacePrefs.getFloat(KEPT_HUE, DEFAULT_HUE).coerceIn(0f, 1f)
         saturation = interfacePrefs.getFloat(KEPT_SATURATION, 1f).coerceIn(0f, 1f)
         brightness = interfacePrefs.getFloat(KEPT_BRIGHTNESS, 1f).coerceIn(0f, 1f)
         otherColour = listOf(KEPT_MASK_HUE, KEPT_MASK_SATURATION, KEPT_MASK_BRIGHTNESS).map { interfacePrefs.getFloat(it, 0f).coerceIn(0f, 1f) }.toFloatArray()
+        // the colours painted with lately, as they were last left: the shared core keeps them only while the app runs
+        colourHistory.restore(interfacePrefs.getString(KEPT_HISTORY, "").orEmpty().split(',').mapNotNull { it.toUIntOrNull(16) })
+        keptHistory = colourHistory.colours().joinToString(",") { it.toString(16) }
+        history = colourHistory.colours().map { it.toInt() }
     }
 
     /** Keeps the brush colour and the masks' for the next session. */
@@ -303,6 +310,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             .putFloat(KEPT_HUE, brush[0]).putFloat(KEPT_SATURATION, brush[1]).putFloat(KEPT_BRIGHTNESS, brush[2])
             .putFloat(KEPT_MASK_HUE, mask[0]).putFloat(KEPT_MASK_SATURATION, mask[1]).putFloat(KEPT_MASK_BRIGHTNESS, mask[2])
             .apply()
+    }
+
+    /** Keeps the colour history for the next session, once it has changed (a paint stroke ended, or it was cleared). */
+    private fun keepColourHistory() {
+        val now = colourHistory.colours().joinToString(",") { it.toString(16) }
+        if (now == keptHistory) return
+        keptHistory = now
+        interfacePrefs.edit().putString(KEPT_HISTORY, now).apply()
     }
 
     /**
@@ -2722,6 +2737,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Saves the open artwork where it is (the app going into the background). */
     fun saveNow() {
         keepColour()
+        keepColourHistory()
         val s = session ?: return
         val dir = artworkDir ?: return
         noteTime()
@@ -4919,6 +4935,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return
         if (studioOpen || brushQuestionOpen || brushesRead.isEmpty()) return
         if (shownSet == RECENT_SET) shownSet = currentBrush?.set?.toInt() ?: 0
+        val told = mutableListOf<String>()
         for (read in brushesRead.toList()) {
             // a library of its own is brought into use off the main thread (its files written)
             if (read.isLibrary()) {
@@ -4926,10 +4943,20 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 continue
             }
             s.addBrushesRead(read, shownSet.toUInt())?.let { shownSet = it.toInt() }
+            // a brush left out, or one drawn with a stand-in for a picture its file doesn't hold, is said
+            s.takeImportReport()?.let { told += it }
         }
         brushesRead.clear()
         libraryChanged()
+        if (told.isNotEmpty()) importTold = told.joinToString("\n\n")
     }
+
+    /**
+     * What a brush import came to, until it has been read: brushes that didn't come in, or that
+     * draw with a stand-in for a picture their file doesn't hold (it comes with the app that made
+     * it). Nothing is told of an import that brought everything as it was.
+     */
+    var importTold by mutableStateOf<String?>(null)
 
     /** All of [uri]'s bytes, read into one array of the file's own size when it is known. */
     private fun readAll(uri: android.net.Uri): ByteArray {
@@ -5367,6 +5394,106 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun librarySource(grain: Boolean, index: Int): ByteArray =
         io.github.artcraftandroid.procraft.core.sourceLibrary(grain).getOrNull(index)?.pixels ?: ByteArray(0)
 
+    // ── Procreate texture library ────────────────────────────────────────────
+
+    /** Names of the Procreate shape/grain PNG assets, in alphabetical order. */
+    private fun procreateAssetNames(grain: Boolean): List<String> {
+        val dir = if (grain) "procreate_textures/grains" else "procreate_textures/shapes"
+        return try {
+            getApplication<Application>().assets.list(dir)
+                ?.filter { it.endsWith(".png") }
+                ?.sorted()
+                ?: emptyList()
+        } catch (_: Throwable) { emptyList() }
+    }
+
+    /** Pretty name from an asset file name: strip path/suffix and dashes. */
+    private fun prettyTextureName(filename: String): String =
+        filename.removeSuffix(".png")
+            .replace("GL-", "")
+            .replace("Brush-Artery-", "")
+            .replace('-', ' ')
+
+    /** Decoded 1024×1024 L bitmap from a Procreate texture asset. */
+    private fun decodeProcreateAsset(grain: Boolean, filename: String): Bitmap? {
+        val dir = if (grain) "procreate_textures/grains" else "procreate_textures/shapes"
+        return try {
+            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+            getApplication<Application>().assets.open("$dir/$filename").use { stream ->
+                BitmapFactory.decodeStream(stream, null, opts)
+            }
+        } catch (_: Throwable) { null }
+    }
+
+    /** Thumbnail bitmaps for the Procreate shape/grain library (name → 256-square grayscale). */
+    val procreateShapeLibrary: List<Pair<String, ImageBitmap?>> by lazy {
+        procreateAssetNames(false).map { f ->
+            val name = prettyTextureName(f)
+            val bmp = decodeProcreateAsset(false, f)?.let { src ->
+                val side = 256
+                val scaled = Bitmap.createScaledBitmap(src, side, side, true)
+                val argb = IntArray(side * side).also { scaled.getPixels(it, 0, side, 0, 0, side, side) }
+                Bitmap.createBitmap(argb.map { px ->
+                    val a = (px ushr 24) and 0xFF
+                    val g = if (a == 0) 0 else ((px ushr 16) and 0xFF)
+                    (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+                }.toIntArray(), side, side, Bitmap.Config.ARGB_8888).asImageBitmap()
+            }
+            name to bmp
+        }
+    }
+    val procreateGrainLibrary: List<Pair<String, ImageBitmap?>> by lazy {
+        procreateAssetNames(true).map { f ->
+            val name = prettyTextureName(f)
+            val bmp = decodeProcreateAsset(true, f)?.let { src ->
+                val side = 256
+                val scaled = Bitmap.createScaledBitmap(src, side, side, true)
+                val argb = IntArray(side * side).also { scaled.getPixels(it, 0, side, 0, 0, side, side) }
+                Bitmap.createBitmap(argb.map { px ->
+                    val a = (px ushr 24) and 0xFF
+                    val g = if (a == 0) 0 else ((px ushr 16) and 0xFF)
+                    (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+                }.toIntArray(), side, side, Bitmap.Config.ARGB_8888).asImageBitmap()
+            }
+            name to bmp
+        }
+    }
+
+    /**
+     * Full-resolution (1024×1024) pixels of Procreate texture [index] from the asset library,
+     * converted to the grayscale ByteArray the brush engine expects.  Returns empty on failure.
+     */
+    fun procreateLibrarySource(grain: Boolean, index: Int): ByteArray {
+        val filename = procreateAssetNames(grain).getOrNull(index) ?: return ByteArray(0)
+        val bmp = decodeProcreateAsset(grain, filename) ?: return ByteArray(0)
+        // convert ALPHA_8 (or any config) bitmap to flat grayscale bytes
+        val side = bmp.width.coerceAtMost(bmp.height)
+        val argb = IntArray(side * side)
+        bmp.getPixels(argb, 0, bmp.width, 0, 0, side, side)
+        val gray = ByteArray(side * side) { i ->
+            val px = argb[i]
+            val a = (px ushr 24) and 0xFF
+            if (a == 0) 0.toByte() else ((px ushr 16) and 0xFF).toByte()
+        }
+        // The engine's sourceFromPicture expects RGBA rows; re-encode as such
+        val rgba = ByteArray(side * side * 4) { i ->
+            val pi = i / 4; val g = gray[pi].toInt() and 0xFF
+            when (i % 4) { 0, 1, 2 -> g.toByte(); else -> 0xFF.toByte() }
+        }
+        return io.github.artcraftandroid.procraft.core.sourceFromPicture(rgba, side.toUInt(), side.toUInt())
+    }
+
+    /** Paired shape/grain names for the GL-* Procreate family (Shape-index, Grain-index). */
+    val procreateTexturePairs: List<Triple<String, Int, Int?>> by lazy {
+        val shapeNames = procreateAssetNames(false).map { prettyTextureName(it) }
+        val grainNames = procreateAssetNames(true).map { prettyTextureName(it) }
+        shapeNames.mapIndexed { si, sn ->
+            val base = sn.replace(" Shape", "")
+            val gi = grainNames.indexOfFirst { it.replace(" Grain", "") == base }.takeIf { it >= 0 }
+            Triple(base, si, gi)
+        }
+    }
+
     /** [bitmap] fitted into the square on black, by its lightness (the shared core's). */
     private fun sourceFrom(bitmap: Bitmap): ByteArray {
         val (w, h) = bitmap.width to bitmap.height
@@ -5796,6 +5923,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun clearHistory() {
         colourHistory.clear()
         history = emptyList()
+        keepColourHistory()
     }
 
     /**
@@ -7542,6 +7670,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         recordFrame()
         // the stroke's colour went into the history (painting with the brush, not an adjustment on)
         history = colourHistory.colours().map { it.toInt() }
+        keepColourHistory()
         if (panel == Panel.LAYERS) layers.firstOrNull { it.current }?.let { loadThumbnail(it.id) }
     }
 
@@ -8265,6 +8394,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val KEPT_MASK_HUE = "colour.mask.hue"
         const val KEPT_MASK_SATURATION = "colour.mask.saturation"
         const val KEPT_MASK_BRIGHTNESS = "colour.mask.brightness"
+        const val KEPT_HISTORY = "colour.history"
         /** Layer thumbnails are read at about the size they show (93 dp at 2 px a dp). */
         const val THUMB_SIDE = 192
         const val HISTORY_SIZE = 10

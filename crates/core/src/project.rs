@@ -333,6 +333,11 @@ impl crate::State {
         }
         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
             canvas.render(gpu, &mut self.doc, None);
+            // a huge canvas keeps no texture a layer's size for next time while its layers are read
+            // (each is 381 MB at 10000 x 10000, and the layer read and its copy take as much again)
+            if canvas.is_huge() {
+                canvas.let_go_of_spares();
+            }
             let changed_now = canvas.take_changed();
             changed_ids = changed_now.iter().copied().collect();
             let mut read_all = || -> Result<(), MobileError> {

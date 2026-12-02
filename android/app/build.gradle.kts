@@ -140,9 +140,13 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix = ".debug"
+            // ".fix2" too: a ProCraft already on the phone (signed with another key) stays untouched, and so does
+            // any earlier "ProCraft fix" (signed with a key of its own: an APK can only update an app signed by its key)
+            applicationIdSuffix = ".debug.fix2"
         }
         release {
+            // its own app id, so it installs NEXT TO any ProCraft (and any earlier ProCraft fix) already on the phone
+            applicationIdSuffix = ".fix2"
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

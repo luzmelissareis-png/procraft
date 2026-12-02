@@ -191,6 +191,11 @@ struct SavedBrush {
     metallic_stock: Option<(String, bool)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     roughness_stock: Option<(String, bool)>,
+    /// Which of those stock images the person supplied themselves ("shape", "grain", "metallic",
+    /// "roughness"): the picture is kept with the brush as any picture of its own is, the stock name
+    /// stays as its file gave it, and nothing stands in for it when the brush comes back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    supplied: Vec<String>,
     /// A dual brush's second, kept whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secondary: Option<Box<SavedBrush>>,
@@ -198,6 +203,16 @@ struct SavedBrush {
     /// name of a file of its own beside the library).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     engine: Option<(String, String)>,
+    /// Settings its file held that no control here is for, as the file had them (written out again
+    /// with the brush).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    carried: Vec<(String, procraft_engine::brush::Carried)>,
+}
+
+/// Whether a stock image's stand-in is what the brush draws with (it names a picture that comes with
+/// the app that made its file, and the person hasn't supplied that picture).
+fn stands_in(stock: &Option<StockImage>) -> bool {
+    stock.as_ref().is_some_and(|s| !s.supplied)
 }
 
 /// A brush's maker as kept: their name, and their picture and signature (PNG, as text).
@@ -653,10 +668,11 @@ impl State {
                     .map(|(k, c)| (brushfile::pressure_curve_key(k).to_owned(), points(c)))
                     .collect()
             }),
-            // a stock shape's is made again from its name when the brush comes back
-            shape_source: brush.shape.source.as_ref().filter(|_| brush.stock.shape.is_none()).map(source),
-            // a stock grain's is made again from its name when the brush comes back
-            grain_source: brush.grain.source.as_ref().filter(|_| brush.stock.grain.is_none()).map(source),
+            // a stock shape's stand-in is made again from its name when the brush comes back (a
+            // picture the person supplied for it is kept, as any picture of its own is)
+            shape_source: brush.shape.source.as_ref().filter(|_| !stands_in(&brush.stock.shape)).map(source),
+            // a stock grain's, likewise
+            grain_source: brush.grain.source.as_ref().filter(|_| !stands_in(&brush.stock.grain)).map(source),
             grain_file: brush
                 .grain_file_now()
                 .map(|f| SavedGrainFile { width: f.width, full: f.full.as_ref().map(|g| (g.id, g.side)) }),
@@ -683,8 +699,19 @@ impl State {
             roughness_image: image(brush.roughness.image, base.roughness.image),
             metallic_stock: brush.stock.metallic.as_ref().map(|s| (s.name.clone(), s.inverted)),
             roughness_stock: brush.stock.roughness.as_ref().map(|s| (s.name.clone(), s.inverted)),
+            supplied: [
+                ("shape", &brush.stock.shape),
+                ("grain", &brush.stock.grain),
+                ("metallic", &brush.stock.metallic),
+                ("roughness", &brush.stock.roughness),
+            ]
+            .into_iter()
+            .filter(|(_, stock)| stock.as_ref().is_some_and(|s| s.supplied))
+            .map(|(role, _)| role.to_owned())
+            .collect(),
             secondary: brush.secondary.as_ref().map(|s| Box::new(self.saved_brush(s, None, images))),
             engine: brush.engine.as_ref().map(|e| (e.engine.clone(), images.bytes(&e.data))),
+            carried: brush.carried.clone(),
         }
     }
 
@@ -766,27 +793,54 @@ impl State {
                 material.source = crate::brush_pictures::source_of(text, pictures);
             }
         }
-        // the stock images its file named, stood in for by our nearest as they are now
-        let stock = |kept: &Option<(String, bool)>| {
-            kept.as_ref().map(|(name, inverted)| StockImage { name: name.clone(), inverted: *inverted })
+        // the stock images its file named, stood in for by our nearest as they are now, except those
+        // the person supplied (their pictures are kept with the brush)
+        let stock = |kept: &Option<(String, bool)>, role: &str| {
+            kept.as_ref().map(|(name, inverted)| StockImage {
+                name: name.clone(),
+                inverted: *inverted,
+                supplied: b.supplied.iter().any(|r| r == role),
+            })
         };
         brush.stock = StockImages {
-            shape: stock(&b.shape_stock),
-            grain: stock(&b.grain_stock),
-            metallic: stock(&b.metallic_stock),
-            roughness: stock(&b.roughness_stock),
+            shape: stock(&b.shape_stock, "shape"),
+            grain: stock(&b.grain_stock, "grain"),
+            metallic: stock(&b.metallic_stock, "metallic"),
+            roughness: stock(&b.roughness_stock, "roughness"),
         };
+        // a supplied picture that can't be found any more is no picture: the stand-in comes back, and
+        // the brush says so (it is no longer called supplied)
+        for (role, stock, found) in [
+            ("shape", &mut brush.stock.shape, brush.shape.source.is_some()),
+            ("grain", &mut brush.stock.grain, brush.grain.source.is_some()),
+            ("metallic", &mut brush.stock.metallic, brush.metallic.source.is_some()),
+            ("roughness", &mut brush.stock.roughness, brush.roughness.source.is_some()),
+        ] {
+            if let Some(s) = stock
+                && s.supplied
+                && !found
+            {
+                log::warn!(
+                    "a brush's supplied {role} picture \u{201c}{}\u{201d} can't be found: a stand-in is drawn",
+                    s.name
+                );
+                s.supplied = false;
+            }
+        }
+        // (a library written by hand or by a newer app may hold what can't be written out again: those go)
+        brush.carried = b.carried.iter().filter(|(k, v)| !k.is_empty() && v.is_sound()).cloned().collect();
+        brush.carried.truncate(procraft_engine::brush::Carried::MOST_SETTINGS);
         let png = |text: &Option<String>| text.as_deref().and_then(picture);
         brush.thumbnail = png(&b.thumbnail);
         brush.engine = b.engine.as_ref().and_then(|(engine, text)| {
             let data = picture(text)?;
             Some(procraft_engine::brush::OutsideBrush { engine: engine.clone(), data })
         });
-        if let Some(s) = &brush.stock.shape {
+        if let Some(s) = brush.stock.shape.as_ref().filter(|s| !s.supplied) {
             let texture = Texture::Stock { name: s.name.clone(), inverted: s.inverted };
             (brush.shape.image, brush.shape.source, _) = crate::brush_files::shape_for(&texture);
         }
-        if let Some(s) = &brush.stock.grain {
+        if let Some(s) = brush.stock.grain.as_ref().filter(|s| !s.supplied) {
             let texture = Texture::Stock { name: s.name.clone(), inverted: s.inverted };
             (brush.grain.image, brush.grain.source) =
                 crate::brush_files::grain_for(&texture, brush.thumbnail.as_deref());
@@ -794,7 +848,7 @@ impl State {
         for (stock, material) in
             [(&brush.stock.metallic, &mut brush.metallic), (&brush.stock.roughness, &mut brush.roughness)]
         {
-            if let Some(s) = stock {
+            if let Some(s) = stock.as_ref().filter(|s| !s.supplied) {
                 let texture = Texture::Stock { name: s.name.clone(), inverted: s.inverted };
                 material.image = crate::brush_files::material_for(&texture).0;
             }

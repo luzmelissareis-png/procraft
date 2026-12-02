@@ -28,6 +28,22 @@ impl ColourHistory {
         self.kept().clear();
     }
 
+    /// Puts back the colours an earlier run kept (newest first, as [`ColourHistory::colours`] gave
+    /// them), into a history with none yet: one that has painted already is left as it is. Each
+    /// colour counts once, and only the newest [`HISTORY_SIZE`] stay.
+    pub fn restore(&self, colours: Vec<u32>) {
+        let mut kept = self.kept();
+        if !kept.is_empty() {
+            return;
+        }
+        for c in colours {
+            let c = c & 0xFF_FFFF;
+            if kept.len() < HISTORY_SIZE && !kept.contains(&c) {
+                kept.push(c);
+            }
+        }
+    }
+
     /// The last colour painted with other than `current`, to go back to.
     pub fn previous(&self, current: u32) -> Option<u32> {
         let current = current & 0xFF_FFFF;
@@ -87,5 +103,33 @@ mod tests {
         s.set_color(0.0, 0.0, 1.0);
         s.stroke_end(at(10.0));
         assert_eq!(h.colours(), vec![0xFF0000]);
+    }
+
+    #[test]
+    fn a_history_kept_from_an_earlier_run_is_put_back_newest_first() {
+        let h = ColourHistory::new();
+        // each colour once (the top byte is no part of a colour: 0x01000001 is 1), newest first
+        h.restore(vec![3, 2, 2, 0x0100_0001, 1, 0]);
+        assert_eq!(h.colours(), vec![3, 2, 1, 0]);
+        // paint strokes go in front of them
+        h.painted(9);
+        assert_eq!(h.colours(), vec![9, 3, 2, 1, 0]);
+        // a history that has painted already is left as it is
+        h.restore(vec![7, 8]);
+        assert_eq!(h.colours(), vec![9, 3, 2, 1, 0]);
+
+        // only the newest few stay
+        let h = ColourHistory::new();
+        h.restore((0..30u32).rev().collect());
+        assert_eq!(h.colours().len(), HISTORY_SIZE);
+        assert_eq!(h.colours().first(), Some(&29));
+        assert_eq!(h.colours().last(), Some(&20));
+
+        // one cleared (the app's Clear) takes a kept history again, and an empty one changes nothing
+        h.clear();
+        h.restore(Vec::new());
+        assert!(h.colours().is_empty());
+        h.restore(vec![5]);
+        assert_eq!(h.colours(), vec![5]);
     }
 }

@@ -163,6 +163,7 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
         };
         let screen = config.as_ref().map_or(Profile::Srgb, screen_profile);
         // wait for the next image before looking at the input, so the frame shows the latest
+        let acquiring = Instant::now();
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
             wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
@@ -181,11 +182,15 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
                 continue;
             }
         };
+        let acquired = acquiring.elapsed();
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        {
+        let (drawn, newest, started_ms, interval) = {
             let mut guard = shared.lock();
             let st = &mut *guard;
             let held = Instant::now();
+            // (for the latency probe: latency.rs)
+            let started_ms = crate::latency::uptime_ms();
+            let newest = crate::latency::newest_event();
             // the window changed size while the image was awaited (the device turned): the view is
             // already for the new size, so this image is let go and the surface configured again
             if st.window_size != size {
@@ -193,10 +198,13 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
             }
             st.draw_frame(&view, format, size, screen, started);
             let now = Instant::now();
+            let mut interval = None;
             if let Some(prev) = last_present {
                 st.frame_interval_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+                interval = Some(st.frame_interval_ms);
             }
             last_present = Some(now);
+            let drawn = held.elapsed();
             // everything else waits on the lock meanwhile
             if held.elapsed() > SLOW_FRAME {
                 log::warn!("a frame held the canvas {} ms", held.elapsed().as_millis());
@@ -204,8 +212,18 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
             // whoever waited on the lock meanwhile (a touch) has it next, before this thread's
             // next frame
             parking_lot::MutexGuard::unlock_fair(guard);
-        }
+            (drawn, newest, started_ms, interval)
+        };
+        let presenting = Instant::now();
         queue.present(frame);
+        crate::latency::frame(crate::latency::Frame {
+            newest,
+            started: started_ms,
+            acquire: acquired,
+            draw: drawn,
+            present: presenting.elapsed(),
+            interval,
+        });
         showing.shown();
         if !std::mem::replace(&mut pipelines_kept, true) {
             keep_pipelines(&shared);

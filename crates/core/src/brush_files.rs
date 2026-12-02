@@ -6,7 +6,7 @@
 use procraft_engine::brush::{
     Author, Brush, FULL_GRAIN_MOST, FullGrain, GrainFile, MaterialSource, ShapeFile, Source, StockImage, StockImages,
 };
-use procraft_engine::brushfile::{self, BrushFile, Pictures, Texture};
+use procraft_engine::brushfile::{self, BrushFile, Failure, Pictures, Texture};
 use procraft_engine::brushlibrary;
 use procraft_engine::curve::Curve;
 use procraft_engine::stroke::LEAST_ROUNDNESS;
@@ -14,6 +14,7 @@ use procraft_engine::textures::{self, TEXTURE_SIZE, grain, shape};
 
 use crate::CanvasSession;
 use crate::brush_library::LibrarySet;
+use crate::brush_report::{self, ImportReport};
 
 /// The set brushes from single brush files go into.
 const IMPORTED: &str = "Imported";
@@ -148,14 +149,28 @@ pub enum ReadBrushes {
     /// A set of their own at the top of the library (a set file's, or another app's brushes),
     /// called `name` ("Imported" if that is blank); another app's with its file (its name, if
     /// known, and its bytes), for a plugin's brush engine to make brushes of too.
-    Set { name: String, brushes: Vec<Brush>, file: Option<(String, std::sync::Arc<[u8]>)> },
-    /// One brush, at the top of the "Imported" set.
-    One(Box<Brush>),
+    ///
+    /// A set file's also comes with what its import came to (`report`): the brushes that didn't
+    /// come in, and those with something standing in for a picture the file doesn't hold. A set
+    /// of none (every brush of its file failed) adds nothing, but tells why.
+    Set {
+        name: String,
+        brushes: Vec<Brush>,
+        file: Option<(String, std::sync::Arc<[u8]>)>,
+        report: Option<ImportReport>,
+    },
+    /// One brush, at the top of the "Imported" set, with what its import came to.
+    One(Box<Brush>, Option<ImportReport>),
     /// A file of ours from before (a set, or a brush for the set shown), as its text.
     Text(String),
     /// A library of their own called `name` (numbered if another has it): its sets (name, icon,
     /// brushes) and its tools' brushes (paint, erase, smudge).
     Library { name: String, sets: Vec<(String, u32, Vec<Brush>)>, tools: [(usize, usize); 3] },
+    /// Pictures, not brushes: a picture file (PNG or JPEG), or a zip of them, supplied for the pictures
+    /// the library's brushes name and their files don't hold (see `supplied_pictures.rs`). Added,
+    /// they add no brush: each goes to the brushes that name a picture with its file name, and what
+    /// came of it is told (`take_import_report`). `left_out` says what a zip held that wasn't taken.
+    Pictures { offered: Vec<crate::supplied_pictures::Offered>, left_out: Vec<String> },
 }
 
 /// A library file's sets in `bytes`, as a library called `name`; none if it isn't one.
@@ -176,12 +191,92 @@ fn read_library(bytes: &[u8], name: String) -> Option<ReadBrushes> {
     Some(ReadBrushes::Library { name, sets, tools: [paint, erase, smudge].map(|t| t.unwrap_or((0, 0))) })
 }
 
+/// What a brush of a set file is held at while it is made (its pictures, packed and decoded), in
+/// bytes: how many are made side by side follows from it (see [`procraft_engine::par`]).
+const EACH_BRUSH_BYTES: usize = 48 << 20;
+
 /// Our brush file's or set file's brushes in `bytes`.
 fn read_ours(bytes: &[u8]) -> Option<ReadBrushes> {
-    if let Some((name, files)) = brushfile::read_set(bytes) {
-        return Some(ReadBrushes::Set { name, brushes: files.iter().map(brush_from).collect(), file: None });
+    if let Some(set) = brushfile::SetFile::open(bytes).filter(|set| !set.folders.is_empty()) {
+        return Some(read_set_file(&set));
     }
-    Some(ReadBrushes::One(Box::new(brush_from(&brushfile::read(bytes)?))))
+    let file = brushfile::read(bytes)?;
+    let brush = brush_from(&file);
+    let mut keys = vec![file.unread.clone()];
+    keys.extend(file.secondary.as_ref().map(|second| second.unread.clone()));
+    let mut kept = vec![carried_names(&file)];
+    kept.extend(file.secondary.as_ref().map(|second| carried_names(second)));
+    let report = ImportReport {
+        set: brush.name.clone(),
+        listed: 1,
+        brushes: vec![brush_report::report_for(&file, &brush)],
+        unread: brush_report::unread_settings(keys.iter()),
+        carried: brush_report::unread_settings(kept.iter()),
+        ..ImportReport::default()
+    };
+    log_report(&report);
+    Some(ReadBrushes::One(Box::new(brush), Some(report)))
+}
+
+/// The names of the settings of a brush file that were kept as the file had them.
+fn carried_names(file: &brushfile::BrushFile) -> Vec<String> {
+    file.carried.iter().map(|(k, _)| k.clone()).collect()
+}
+
+/// A set file's brushes, each read from the file, made and let go of in turn (a few side by side),
+/// so that the file's pictures aren't all held at once; and how it went, brush by brush.
+fn read_set_file(set: &brushfile::SetFile<'_>) -> ReadBrushes {
+    let made = procraft_engine::par::side_by_side_within(&set.folders, EACH_BRUSH_BYTES, |folder| {
+        set.read(folder).map(|file| {
+            let brush = brush_from(&file);
+            let report = brush_report::report_for(&file, &brush);
+            let unread: Vec<Vec<String>> =
+                std::iter::once(file.unread.clone()).chain(file.secondary.as_ref().map(|s| s.unread.clone())).collect();
+            let kept: Vec<Vec<String>> = std::iter::once(carried_names(&file))
+                .chain(file.secondary.as_ref().map(|s| carried_names(s)))
+                .collect();
+            (brush, report, (unread, kept))
+        })
+    });
+    let mut report = ImportReport {
+        set: set.name.clone(),
+        listed: set.folders.len(),
+        repeated: set.repeated.clone(),
+        unlisted: set.unlisted.clone(),
+        repeated_entries: set.repeated_entries,
+        ..ImportReport::default()
+    };
+    let mut brushes = Vec::with_capacity(set.folders.len());
+    let mut unread: Vec<Vec<String>> = Vec::new();
+    let mut carried: Vec<Vec<String>> = Vec::new();
+    for (at, (folder, made)) in set.folders.iter().zip(made).enumerate() {
+        match made {
+            Some(Ok((brush, about, (keys, kept)))) => {
+                brushes.push(brush);
+                report.brushes.push(about);
+                unread.extend(keys);
+                carried.extend(kept);
+            }
+            Some(Err(why)) => report.failed.push((at + 1, folder.clone(), why)),
+            None => report.failed.push((at + 1, folder.clone(), Failure::Stopped)),
+        }
+    }
+    report.unread = brush_report::unread_settings(unread.iter());
+    report.carried = brush_report::unread_settings(carried.iter());
+    log_report(&report);
+    ReadBrushes::Set { name: set.name.clone(), brushes, file: None, report: Some(report) }
+}
+
+/// An import's report, line by line, in the app's log (a warning if a brush was lost or changed).
+fn log_report(report: &ImportReport) {
+    let lost = !report.failed.is_empty() || report.brushes.is_empty();
+    for (i, line) in report.lines().iter().enumerate() {
+        if i == 0 && (lost || report.approximated() > 0) {
+            log::warn!("{line}");
+        } else {
+            log::info!("{line}");
+        }
+    }
 }
 
 /// Another app's brushes in `bytes` (see [`CanvasSession::import_other_brushes`]), in a set
@@ -190,13 +285,14 @@ fn read_ours(bytes: &[u8]) -> Option<ReadBrushes> {
 fn read_other(bytes: &[u8], name: String, file_name: &str) -> Option<ReadBrushes> {
     let (name, brushes) = other_brushes(bytes, name)?;
     let file = Some((file_name.to_owned(), bytes.into()));
-    (!brushes.is_empty()).then_some(ReadBrushes::Set { name, brushes, file })
+    (!brushes.is_empty()).then_some(ReadBrushes::Set { name, brushes, file, report: None })
 }
 
 /// The brushes in a file the user chose, called `file_name` (if known), as
 /// [`CanvasSession::import_any_brushes`] takes them, not yet added: another app's when its name
 /// says so (see [`OTHER_BRUSH_EXTENSIONS`]); else ours (a brush or set file, or one of ours from
-/// before), then another app's told apart by its contents. None if the file holds none.
+/// before), then another app's told apart by its contents, then pictures to supply (a PNG or JPEG,
+/// or a zip of them). None if the file holds none of these.
 pub fn read_any_brushes(bytes: &[u8], file_name: Option<String>) -> Option<ReadBrushes> {
     let name = file_name.unwrap_or_default();
     let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem).trim().to_owned();
@@ -218,6 +314,8 @@ pub fn read_any_brushes(bytes: &[u8], file_name: Option<String>) -> Option<ReadB
             Some(ReadBrushes::Text(text.to_owned()))
         })
         .or_else(|| read_other(bytes, if stem.is_empty() { IMPORTED.into() } else { stem }, &name))
+        // not brushes: a picture (or a zip of them) to supply for the ones brushes name and lack
+        .or_else(|| crate::supplied_pictures::read(bytes, &name))
 }
 
 impl CanvasSession {
@@ -227,7 +325,7 @@ impl CanvasSession {
     /// Returns the set they went into, or none if they couldn't be added.
     pub fn add_read_brushes(&self, read: ReadBrushes, shown: u32) -> Option<u32> {
         match read {
-            ReadBrushes::Set { name, mut brushes, file } => {
+            ReadBrushes::Set { name, mut brushes, file, report } => {
                 // the brush engines of plugins on make brushes of another app's file too
                 let hooks = self.shared.lock().hooks.clone();
                 if let (Some(hooks), Some((file_name, bytes))) = (hooks, file) {
@@ -235,6 +333,12 @@ impl CanvasSession {
                     crate::plugin_brushes::join_made(&mut brushes, made);
                 }
                 let mut st = self.shared.lock();
+                // what the import came to is told once (see `take_import_report`)
+                st.import_report = report.as_ref().and_then(ImportReport::told);
+                // a set none of whose brushes read adds nothing
+                if brushes.is_empty() {
+                    return None;
+                }
                 brushes.iter_mut().for_each(|b| st.grain_store.take(b));
                 let name = if name.trim().is_empty() { IMPORTED.to_owned() } else { name.trim().to_owned() };
                 let origins = vec![None; brushes.len()];
@@ -242,8 +346,9 @@ impl CanvasSession {
                 st.move_brush_refs(|(rs, ri)| Some((rs + 1, ri)));
                 Some(0)
             }
-            ReadBrushes::One(mut brush) => {
+            ReadBrushes::One(mut brush, report) => {
                 let mut st = self.shared.lock();
+                st.import_report = report.as_ref().and_then(ImportReport::told);
                 st.grain_store.take(&mut brush);
                 let at = match st.library.iter().position(|s| s.name == IMPORTED) {
                     Some(at) => at,
@@ -269,6 +374,14 @@ impl CanvasSession {
             }
             ReadBrushes::Text(text) => self.import_brush_file(shown, text),
             ReadBrushes::Library { name, sets, tools } => self.add_brush_library(name, sets, tools),
+            ReadBrushes::Pictures { mut offered, left_out } => {
+                // no brush is added: the pictures go to the brushes that name them, and what came
+                // of it is told once
+                let mut st = self.shared.lock();
+                let told = st.supply_pictures(&mut offered, &left_out);
+                st.import_report = Some(told);
+                None
+            }
         }
     }
 }
@@ -284,10 +397,10 @@ impl BrushEngines {
     /// go: a long call, not for the interface's thread.
     pub fn make(&self, read: ReadBrushes) -> ReadBrushes {
         match (read, &self.0) {
-            (ReadBrushes::Set { name, mut brushes, file: Some((file_name, bytes)) }, Some(hooks)) => {
+            (ReadBrushes::Set { name, mut brushes, file: Some((file_name, bytes)), report }, Some(hooks)) => {
                 let made = crate::plugin_brushes::make_brushes(hooks, &file_name, &bytes);
                 crate::plugin_brushes::join_made(&mut brushes, made);
-                ReadBrushes::Set { name, brushes, file: None }
+                ReadBrushes::Set { name, brushes, file: None, report }
             }
             (read, _) => read,
         }
@@ -315,12 +428,27 @@ pub fn read_brushes(bytes: Vec<u8>, file_name: Option<String>) -> Option<std::sy
 
 #[uniffi::export]
 impl CanvasSession {
+    /// What the last brush import came to, in a line or two, if there is anything to tell (a brush
+    /// that didn't come in, or came in with a stand-in for a picture its file doesn't hold); told
+    /// once. The brushes themselves are in the library; the details are in the app's log.
+    pub fn take_import_report(&self) -> Option<String> {
+        self.shared.lock().import_report.take()
+    }
+}
+
+#[uniffi::export]
+impl CanvasSession {
     /// The brush engines of plugins on make brushes of `read`'s file too (another app's), joined to
     /// its brushes, so that adding them is quick: a long call, not for the main thread.
     pub fn make_engine_brushes(&self, read: std::sync::Arc<BrushesRead>) {
         let engines = self.brush_engines();
         let mut held = read.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(brushes) = held.take() {
+        if let Some(mut brushes) = held.take() {
+            // pictures to supply are read here too, for the brushes that name them (the library is
+            // looked at for a moment only: reading goes on without it)
+            if let ReadBrushes::Pictures { offered, .. } = &mut brushes {
+                self.prepare_pictures(offered);
+            }
             *held = Some(engines.make(brushes));
         }
     }
@@ -1863,7 +1991,7 @@ fn brush_from(file: &BrushFile) -> Brush {
     }
     // the stock images it names, to name again when it is written out
     let stock = |t: &Texture| match t {
-        Texture::Stock { name, inverted } => Some(StockImage { name: name.clone(), inverted: *inverted }),
+        Texture::Stock { name, inverted } => Some(StockImage::named(name.clone(), *inverted)),
         _ => None,
     };
     b.stock = StockImages {
@@ -1872,6 +2000,8 @@ fn brush_from(file: &BrushFile) -> Brush {
         metallic: stock(&file.metallic),
         roughness: stock(&file.roughness),
     };
+    // the file's settings that no control here is for, to write out again with it
+    b.carried = file.carried.clone();
     // its own preview, if it can be shown
     b.thumbnail = file.thumbnail.as_deref().filter(|t| thumbnail_pixels(t).is_some()).map(Into::into);
     // drawn by a plugin's brush engine, if one was
@@ -2348,7 +2478,7 @@ pub(crate) fn image_side(longest: usize) -> usize {
 
 /// A decoded image (as [`gray_square`] takes it) at up to [`FULL_GRAIN_MOST`] a side, if it has more
 /// than a `Source` holds.
-fn full_image(size: (usize, usize, usize), buf: &[u8], inverted: bool) -> Option<FullGrain> {
+pub(crate) fn full_image(size: (usize, usize, usize), buf: &[u8], inverted: bool) -> Option<FullGrain> {
     let longest = size.0.max(size.1);
     (longest > TEXTURE_SIZE)
         .then(|| image_side(longest))
@@ -3848,6 +3978,259 @@ mod tests {
         // nothing without an image in the file
         let stock = Texture::Stock { name: "Paper".into(), inverted: false };
         assert!(grain_file_for(&stock, Some(&source)).is_none());
+    }
+
+    // ---- what an import came to: brushes lost, brushes that stand in for pictures the file lacks ----
+
+    use crate::brush_report::{BrushReport, Note};
+    use procraft_engine::brushfile::Role;
+
+    /// A set file named "Sample" of `brushes`, in folders BRUSH-0..., the shape picture of each given
+    /// by `shape` (by place).
+    fn sample_set(brushes: &[Brush], shape: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
+        let shapes: Vec<Vec<u8>> = (0..brushes.len()).map(shape).collect();
+        let list: Vec<(&Brush, &str, Pictures<'_>)> = brushes
+            .iter()
+            .zip(&shapes)
+            .map(|(b, shape)| {
+                (
+                    b,
+                    "",
+                    Pictures {
+                        shape_png: shape,
+                        grain_png: None,
+                        metallic_png: None,
+                        roughness_png: None,
+                        thumbnail_png: b"thumb",
+                        author_png: None,
+                        signature_png: None,
+                        secondary: None,
+                    },
+                )
+            })
+            .collect();
+        brushfile::write_set("Sample", &list, |i| format!("BRUSH-{i}"))
+    }
+
+    /// `file` without the entries `leave_out` says.
+    fn without(file: &[u8], leave_out: impl Fn(&str) -> bool) -> Vec<u8> {
+        use procraft_engine::zip::{ZipReader, ZipWriter};
+        let zip = ZipReader::new(file).unwrap();
+        let mut out = ZipWriter::new();
+        for name in zip.names().map(str::to_owned).collect::<Vec<_>>() {
+            if !leave_out(&name) {
+                out.add(&name, &zip.read(&name).unwrap());
+            }
+        }
+        out.finish()
+    }
+
+    fn read_set_of(file: &[u8]) -> (Vec<Brush>, ImportReport) {
+        let Some(ReadBrushes::Set { brushes, report: Some(report), .. }) =
+            read_any_brushes(file, Some("Sample.brushset".into()))
+        else {
+            panic!("a set with its report");
+        };
+        (brushes, report)
+    }
+
+    fn stock(name: &str, inverted: bool) -> Option<StockImage> {
+        Some(StockImage::named(name, inverted))
+    }
+
+    #[test]
+    fn a_setting_past_the_end_of_its_control_is_drawn_at_the_end_and_told_of() {
+        // a file whose jitters are 200% (13.78 for each: the control's end is 100%, which is 3)
+        let picture = sized_gray_png(256, 256, &vec![200; 256 * 256]);
+        let file = sample_set(&[Brush { name: "Jittery".into(), ..Brush::round_pen() }], |_| picture.clone());
+        let set = brushfile::SetFile::open(&file).expect("a set");
+        let mut read = set.read(&set.folders[0]).expect("a brush");
+        for key in ["jitter_lateral", "jitter_linear"] {
+            read.settings.iter_mut().find(|(k, _)| k == key).expect(key).1 = 2.0;
+        }
+        let brush = brush_from(&read);
+        // drawn with the control's end: neither 2 nor left out
+        assert_eq!((brush.setting("jitter_lateral"), brush.setting("jitter_linear")), (1.0, 1.0));
+        let about = brush_report::report_for(&read, &brush);
+        let held = |key: &str| Note::Held { key: key.into(), file: "13.784".into(), held: "3".into() };
+        assert_eq!(about.notes, vec![held("plotJitter"), held("plotJitterLongitudinal")]);
+        // it is no stand-in for a picture, and is told apart from one
+        assert!(about.limited() && !about.approximated());
+        let report = ImportReport { set: "Sample".into(), listed: 1, brushes: vec![about], ..ImportReport::default() };
+        assert_eq!((report.limited(), report.approximated()), (1, 0));
+        assert!(report.worth_telling());
+        let said = report.summary().expect("something to tell");
+        assert!(said.contains("1 asks for a setting past the end of this app's control"), "{said}");
+        assert!(!said.contains("pictures the file doesn't hold"), "{said}");
+        let told = report.told().expect("something to tell");
+        assert!(told.contains("Settings held at the end of a control: \u{201c}Jittery\u{201d}."), "{told}");
+        assert!(!told.contains("Drawn with stand-ins"), "{told}");
+        let log = report.lines().join("\n");
+        assert!(
+            log.contains(
+                "Jittery: plotJitter is 13.784 in the file, past the end of this app's control for it: held at 3"
+            ),
+            "{log}"
+        );
+        // a brush whose numbers are all within their controls' ends tells of nothing of the kind
+        let fine = set.read(&set.folders[0]).expect("a brush");
+        let again = brush_from(&fine);
+        assert!(!brush_report::report_for(&fine, &again).limited());
+    }
+
+    #[test]
+    fn an_import_tells_which_brushes_stand_in_for_pictures_the_file_doesnt_hold() {
+        let mut kombu = Brush { name: "Kombu".into(), ..Brush::round_pen() };
+        kombu.stock.shape = stock("Procreate_Library/Kombu_Shape.png", true);
+        kombu.stock.grain = stock("Procreate_Library/Kombu_Grain.png", false);
+        // a plain preset of the other app is the same plain thing here: not a stand-in
+        let mut hard = Brush { name: "Hard".into(), ..Brush::round_pen() };
+        hard.stock.shape = stock("Brush-Preset-Hard.png", false);
+        hard.stock.grain = stock("Brush-Preset-Blank.png", false);
+        // one whose own picture is in the file
+        let own = Brush { name: "Own".into(), ..Brush::round_pen() };
+        let picture = sized_gray_png(256, 256, &vec![200; 256 * 256]);
+        let file = sample_set(&[kombu, hard, own], |i| if i == 2 { picture.clone() } else { b"x".to_vec() });
+        let (brushes, report) = read_set_of(&file);
+        assert_eq!((brushes.len(), report.listed, report.brushes.len()), (3, 3, 3));
+        assert!(report.failed.is_empty());
+
+        let [kombu, hard, own] = &report.brushes[..] else { panic!("three") };
+        assert_eq!(kombu.name, "Kombu");
+        assert!(kombu.notes.contains(&Note::StandIn(Role::Shape, "Procreate_Library/Kombu_Shape.png".into())));
+        assert!(kombu.notes.contains(&Note::StandIn(Role::Grain, "Procreate_Library/Kombu_Grain.png".into())));
+        assert!(kombu.approximated());
+        assert!(hard.notes.contains(&Note::Preset(Role::Shape, "Brush-Preset-Hard.png".into())));
+        assert!(!hard.approximated());
+        assert!(own.notes.is_empty() && !own.approximated());
+        assert_eq!(report.approximated(), 1);
+
+        let said = report.summary().expect("something to tell");
+        assert!(said.contains("3 of 3 brushes imported"), "{said}");
+        assert!(said.contains("1 uses pictures the file doesn't hold"), "{said}");
+        // the log names the brush and the picture
+        let log = report.lines().join("\n");
+        assert!(
+            log.contains("Kombu: the shape \u{201c}Procreate_Library/Kombu_Shape.png\u{201d} comes with Procreate"),
+            "{log}"
+        );
+        // what the person is shown names the brushes that stand in, and no other
+        let told = report.told().expect("something to tell");
+        assert!(told.contains("Drawn with stand-ins: \u{201c}Kombu\u{201d}."), "{told}");
+        assert!(!told.contains("\u{201c}Hard\u{201d}") && !told.contains("\u{201c}Own\u{201d}"), "{told}");
+        assert!(told.ends_with("The Share log in the app's menu has every detail."), "{told}");
+    }
+
+    #[test]
+    fn what_the_person_is_shown_names_the_brushes_that_didnt_come_in_and_why_and_keeps_to_a_few_lines() {
+        let mut report = ImportReport { set: "Many".into(), listed: 30, ..ImportReport::default() };
+        for i in 0..20 {
+            let mut b = BrushReport { name: format!("B{i}"), ..BrushReport::default() };
+            b.notes.push(Note::StandIn(Role::Grain, format!("Procreate_Library/G{i}.png")));
+            report.brushes.push(b);
+        }
+        for i in 0..10 {
+            report.failed.push((21 + i, format!("F{i}"), Failure::Missing));
+        }
+        let told = report.told().expect("something to tell");
+        assert!(told.contains("20 of 30 brushes imported") && told.contains("10 couldn't be read"), "{told}");
+        assert!(told.contains("Drawn with stand-ins: \u{201c}B0\u{201d}, \u{201c}B1\u{201d}, \u{201c}B2\u{201d}, \u{201c}B3\u{201d}, \u{201c}B4\u{201d} and 15 more."), "{told}");
+        assert!(told.contains("Not imported: #21 (the file has no Brush.archive for it), #22"), "{told}");
+        assert!(told.contains(" and 7 more."), "{told}");
+        assert!(told.lines().count() <= 10, "{} lines: {told}", told.lines().count());
+        // nothing to tell, nothing shown
+        let clean = ImportReport {
+            set: "Clean".into(),
+            listed: 1,
+            brushes: vec![BrushReport::default()],
+            ..ImportReport::default()
+        };
+        assert_eq!(clean.told(), None);
+    }
+
+    #[test]
+    fn a_picture_that_cant_be_read_is_told_of_not_swapped_in_silently() {
+        let file = sample_set(&[Brush::round_pen()], |_| b"not a picture".to_vec());
+        let (brushes, report) = read_set_of(&file);
+        assert_eq!(brushes.len(), 1);
+        assert_eq!(report.brushes[0].notes, [Note::Unusable(Role::Shape)]);
+        assert_eq!(report.approximated(), 1);
+        assert!(report.summary().is_some());
+    }
+
+    #[test]
+    fn a_set_with_a_brush_that_wont_read_brings_in_the_others_and_says_which() {
+        let brushes: Vec<Brush> = (0..3).map(|i| Brush { name: format!("B{i}"), ..Brush::round_pen() }).collect();
+        let file = sample_set(&brushes, |_| b"x".to_vec());
+        let file = without(&file, |n| n == "BRUSH-1/Brush.archive");
+        let (read, report) = read_set_of(&file);
+        assert_eq!(read.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["B0", "B2"]);
+        assert_eq!(report.failed, [(2, "BRUSH-1".to_owned(), Failure::Missing)]);
+        let said = report.summary().unwrap();
+        assert!(said.contains("2 of 3 brushes imported") && said.contains("#2"), "{said}");
+    }
+
+    #[test]
+    fn a_set_none_of_whose_brushes_read_adds_nothing_and_says_why_once() {
+        let brushes: Vec<Brush> = (0..2).map(|i| Brush { name: format!("B{i}"), ..Brush::round_pen() }).collect();
+        let file = sample_set(&brushes, |_| b"x".to_vec());
+        let file = without(&file, |n| n.ends_with("/Brush.archive"));
+        let s = CanvasSession::new(64, 64);
+        let sets_before = s.brush_library().len();
+        assert_eq!(s.import_any_brushes(file, Some("Sample.brushset".into()), 0), None);
+        assert_eq!(s.brush_library().len(), sets_before, "no empty set added");
+        let said = s.take_import_report().expect("told why");
+        assert!(said.contains("None of") && said.contains("2 brushes could be read"), "{said}");
+        assert_eq!(s.take_import_report(), None, "told once");
+    }
+
+    #[test]
+    fn a_clean_import_has_nothing_to_tell() {
+        let picture = sized_gray_png(256, 256, &vec![200; 256 * 256]);
+        let file = sample_set(&[Brush::round_pen()], |_| picture.clone());
+        let s = CanvasSession::new(64, 64);
+        assert!(s.import_any_brushes(file, Some("Sample.brushset".into()), 0).is_some());
+        assert_eq!(s.take_import_report(), None);
+    }
+
+    #[test]
+    fn a_dual_brush_whose_files_wont_read_is_imported_without_it_and_told_of() {
+        use procraft_engine::zip::{ZipReader, ZipWriter};
+        let mut dual = Brush { name: "Dual".into(), ..Brush::round_pen() };
+        dual.secondary = Some(Box::new(Brush { name: "Second".into(), ..Brush::round_pen() }));
+        let pictures = |_: ()| Pictures {
+            shape_png: b"x",
+            grain_png: None,
+            metallic_png: None,
+            roughness_png: None,
+            thumbnail_png: b"thumb",
+            author_png: None,
+            signature_png: None,
+            secondary: Some(Box::new(Pictures {
+                shape_png: b"x",
+                grain_png: None,
+                metallic_png: None,
+                roughness_png: None,
+                thumbnail_png: b"",
+                author_png: None,
+                signature_png: None,
+                secondary: None,
+            })),
+        };
+        let file = brushfile::write_set("Sample", &[(&dual, "", pictures(()))], |i| format!("BRUSH-{i}"));
+        // its second's archive damaged
+        let zip = ZipReader::new(&file).unwrap();
+        let mut out = ZipWriter::new();
+        for name in zip.names().map(str::to_owned).collect::<Vec<_>>() {
+            let data = if name == "BRUSH-0/Sub01/Brush.archive" { b"junk".to_vec() } else { zip.read(&name).unwrap() };
+            out.add(&name, &data);
+        }
+        let (brushes, report) = read_set_of(&out.finish());
+        assert_eq!(brushes.len(), 1);
+        assert!(brushes[0].secondary.is_none());
+        // (its own picture here is no picture either: that is told of too)
+        assert!(report.brushes[0].notes.contains(&Note::NoSecond(Failure::NotABrush)));
+        assert!(report.summary().is_some());
     }
 
     #[test]

@@ -20,6 +20,8 @@ use wgpu::util::DeviceExt;
 
 use crate::{Gpu, GpuError};
 
+#[cfg(test)]
+mod bounded_work_tests;
 pub(crate) mod plugin_filter;
 pub(crate) mod plugin_picture;
 mod smudge;
@@ -31,6 +33,17 @@ static NEXT_CANVAS: AtomicU64 = AtomicU64::new(1);
 
 /// The most textures the canvas's size kept for reuse (see `Canvas::spares`).
 const SPARES_KEPT: usize = 1;
+
+/// The most the pictures of what isn't worked on (see [`Canvas::set_cache_composites`]) may take
+/// before a canvas whose layers all fit goes without them: four layers' textures, which on one
+/// of 10000 x 10000 pixels are 1.5 GB, more than a phone has to give them. They save compositing
+/// only when many layers would be, and past this the memory is worth more as layers.
+const CACHES_MOST: u64 = 256 << 20;
+
+/// A canvas whose layer takes more than this (5800 x 5800 pixels and up) keeps no texture of a
+/// layer's size only to be quicker next time (see [`Canvas::is_huge`]): on 10000 x 10000 each is
+/// 381 MB, and a phone's memory is better left for the save that follows an edit.
+const HUGE_LAYER: u64 = 128 << 20;
 /// How many pixels of a row or column each pixel of a layer's bounds lines stands for (as
 /// `bounds.wgsl` has it).
 const BOUNDS_STRETCH: u32 = 512;
@@ -44,7 +57,7 @@ const MULTIPLY_MODE: u32 = 1;
 const STROKE_LUMINANCE: u32 = 0x100;
 
 /// The largest uniform block a shader reads.
-const UNIFORM_SIZE: u64 = 144;
+const UNIFORM_SIZE: u64 = 160;
 const _: () = assert!(
     size_of::<LayerUniform>() as u64 <= UNIFORM_SIZE
         && size_of::<StampUniform>() as u64 <= UNIFORM_SIZE
@@ -114,11 +127,13 @@ const STAMP_WORK: u64 = 1 << 10;
 const IN_PLACE_PIXEL_WORK: u64 = 16;
 const IN_PLACE_STAMP_WORK: u64 = 256 << 10;
 
-/// Undo steps kept, and the most memory they may hold (their pixels and the selections they put
-/// back): no more than half the layers' textures' budget, where there is one (a device of little
+/// Undo steps kept (up to 250, the most Procreate's handbook says it keeps; the memory limit
+/// below is what binds first on all but small canvases), and the most memory they may hold (their
+/// pixels and the selections they put back): no more than half the layers' textures' budget,
+/// where there is one (a device of little
 /// memory), so the history never leaves the layers worked on too little room to stay on the GPU;
 /// but never less than the least (a budget that small isn't a device's).
-const MAX_UNDO: usize = 100;
+const MAX_UNDO: usize = 250;
 const MAX_UNDO_BYTES: u64 = 768 << 20;
 const LEAST_UNDO_BYTES: u64 = 256 << 20;
 
@@ -948,6 +963,10 @@ struct LayerUniform {
     /// where its top left is in those (see [`Canvas::draw_scaled`]): what grain fixed to the
     /// canvas is read by.
     scaled: [f32; 4],
+    second_origin: [i32; 2],
+    /// Where the target's top left is on the canvas: a stroke laid into a band of the canvas (see
+    /// [`Canvas::band`]) is drawn into a texture of the band's size, from the canvas's pixels.
+    target_origin: [i32; 2],
 }
 
 impl Default for LayerUniform {
@@ -980,6 +999,8 @@ impl Default for LayerUniform {
             clip_masked: 0.0,
             grain_side: TEXTURE_SIZE as f32,
             scaled: [1.0, 0.0, 0.0, 0.0],
+            second_origin: [0; 2],
+            target_origin: [0; 2],
         }
     }
 }
@@ -997,9 +1018,9 @@ impl Look {
 
 impl LayerUniform {
     /// With the stroke's second, if it has one (a dual brush's).
-    fn with_dual(self, stroke: Option<&ActiveStroke>) -> LayerUniform {
+    fn with_dual(self, stroke: Option<&ActiveStroke>, second_origin: [i32; 2]) -> LayerUniform {
         match stroke.and_then(|s| s.second) {
-            Some(d) => LayerUniform { dual: d.mode + 1, dual_threshold: d.threshold, ..self },
+            Some(d) => LayerUniform { dual: d.mode + 1, dual_threshold: d.threshold, second_origin, ..self },
             None => self,
         }
     }
@@ -1285,7 +1306,7 @@ fn smudge_uniform(s: &StampInstance, style: &StrokeStyle, bbox: IRect, (width, h
         smear_over: 0,
         passed: 0,
         pass_origin: [0; 2],
-        _pad: [0; 2],
+        second_origin: [0; 2],
         kept: -1,
         preserve_alpha: u32::from(style.preserve_alpha),
         // the window's, filled in where it is laid
@@ -1462,7 +1483,7 @@ struct SmudgeUniform {
     /// kept from canvas pixel `pass_origin` on; 0: from the layer as it is.
     passed: u32,
     pass_origin: [i32; 2],
-    _pad: [u32; 2],
+    second_origin: [i32; 2],
 }
 
 const _: () = assert!(size_of::<SmudgeUniform>().is_multiple_of(16));
@@ -2118,11 +2139,22 @@ pub struct Canvas {
     clip_group_second: OnDemand,
     /// Animation Assist playing: the frame shown (alone, no onion skins).
     play_frame: Option<usize>,
-    /// Where a stroke of a blend mode, or one on a locked layer, and a merge are drawn before
-    /// they go back into the layer; made the first time one is.
+    /// Where a merge, a mask put into a layer and a flip are drawn before they go back into the
+    /// layer: a layer's size, made the first time one is.
     scratch: OnDemand,
+    /// Where a stroke of a blend mode, burnt edges or alpha lock is drawn before it goes back into
+    /// the layer, and where an undo or redo swaps a step's pixels with the layer's: a band of the
+    /// canvas (see [`BAND_BYTES`]), not the whole of it, made the first time one is. At 10000 x
+    /// 10000 a layer's size is 381 MiB, which the first such stroke asked of a phone already
+    /// holding the stroke, composite and layer textures.
+    band: OnDemand,
+    /// Rows of the canvas the band holds.
+    band_rows: u32,
     /// A dual brush's second stroke (see [`SecondStroke`]), made when one is first drawn.
-    second_stroke: OnDemand,
+    second_stroke: StrokeWindow,
+    /// Bytes of the first stroke's pixels a dual brush's second keeps aside at once, while its
+    /// stamps are laid over a part of their bounds (see [`StrokeWindow::stage_part`]).
+    second_part_bytes: u64,
     /// The second of the stroke being drawn from the ops (told by [`Op::ClearSecond`]), until it
     /// ends.
     queued_second: Option<SecondStroke>,
@@ -2231,8 +2263,8 @@ pub struct Canvas {
     smudge_params: wgpu::Buffer,
     /// The slots it holds (a smudge stamp's uniform takes two).
     smudge_capacity: u64,
-    /// The most a smudge stroke's window may take, bytes (see `smudge.rs`): what a buffer and a
-    /// binding may hold.
+    /// The most a smudge stroke's work is laid in a window of, bytes (see `smudge.rs`): at most
+    /// what a buffer and a binding may hold, and at most a bounded amount whatever that is.
     smudge_most: u64,
     /// The passes of wet paint a render lays (see [`WetPass`]), and how many it holds.
     wet_params: wgpu::Buffer,
@@ -2245,6 +2277,8 @@ pub struct Canvas {
     dirty: IRect,
     /// Whether the composite is made around pictures of what isn't being worked on, and them.
     cache_composites: bool,
+    /// What the caches may take (see [`CACHES_MOST`]) while the layers all fit.
+    caches_most: u64,
     caches: Option<Caches>,
     /// Caches being remade a little each render (more layers than fit), and the composite left
     /// as it was until they are ready.
@@ -2510,7 +2544,10 @@ impl Canvas {
             clip_group_second: OnDemand::new("clip group 2", width, height, LAYER_FORMAT),
             play_frame: None,
             scratch: OnDemand::new("scratch", width, height, LAYER_FORMAT),
-            second_stroke: OnDemand::new("second stroke", width, height, STROKE_FORMAT),
+            band: OnDemand::new("band", width, band_rows(width, height), LAYER_FORMAT),
+            band_rows: band_rows(width, height),
+            second_stroke: StrokeWindow::new(),
+            second_part_bytes: BAND_BYTES,
             queued_second: None,
             blur_textures: Mutex::new(HashMap::new()),
             spare_before: None,
@@ -2562,12 +2599,13 @@ impl Canvas {
             smudge_params: smudge_params(device, 64),
             smudge_spare: [spare_buffer(device), spare_buffer(device)],
             smudge_capacity: 64,
-            smudge_most: Canvas::smudge_room_for(device),
+            smudge_most: Canvas::smudge_most_for(device),
             wet_params: wet_params(device, 4),
             wet_capacity: 4,
             prediction: Vec::new(),
             ops: Vec::new(),
             cache_composites: false,
+            caches_most: CACHES_MOST,
             caches: None,
             remake: None,
             spare_caches: None,
@@ -2643,12 +2681,17 @@ impl Canvas {
     }
 
     /// Lets go of what is kept only to be quicker next time: the textures of caches let go, a
-    /// transform's copy let go, a blur's working textures, the upload buffers (the system short
-    /// of memory, or the app put away). Each is made again when next wanted.
+    /// transform's copy let go, the scratch and band textures, a blur's working textures, the
+    /// upload buffers (the system short of memory, or the app put away, or a save of a huge
+    /// canvas, see [`Canvas::is_huge`]). Each is made again when next wanted.
     pub fn let_go_of_spares(&mut self) {
         self.spare_caches = None;
         self.spare_before = None;
         self.spares.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        // the scratch texture, a layer's size, made when merging and the like; the band, made
+        // when a stroke is laid by a mode, or an undo or redo
+        self.scratch.let_go();
+        self.band.let_go();
         self.blur_textures.lock().unwrap_or_else(PoisonError::into_inner).clear();
         // a dual brush's second stroke's, unless one is open (or queued)
         let dual = self.active.is_some_and(|a| a.second.is_some())
@@ -2942,21 +2985,57 @@ impl Canvas {
 
     /// Starts a stroke on `layer` (finishing one still open).
     pub fn begin_stroke(&mut self, layer: LayerId, style: StrokeStyle) {
-        self.end_stroke();
-        self.prediction.clear();
-        let within = self.lay_within;
-        self.active = Some(ActiveStroke { layer, style, bounds: IRect::EMPTY, pencil: false, second: None, within });
+        self.begin_stroke_with(layer, style, None);
     }
 
     /// Begins a stroke as [`Canvas::begin_stroke`] does, with a dual brush's second (its stamps
     /// given with [`Canvas::add_second_stamps`]).
     pub fn begin_dual_stroke(&mut self, layer: LayerId, style: StrokeStyle, second: SecondStroke) {
-        self.begin_stroke(layer, style);
-        if let Some(active) = self.active.as_mut() {
-            active.second = Some(second);
-        }
+        self.begin_stroke_with(layer, style, Some(second));
         if !self.measuring {
             self.ops.push(Op::ClearSecond(second));
+        }
+    }
+
+    fn begin_stroke_with(&mut self, layer: LayerId, style: StrokeStyle, second: Option<SecondStroke>) {
+        self.end_stroke();
+        self.prediction.clear();
+        let within = self.lay_within;
+        if !self.measuring {
+            self.note_stroke(&style, second.is_some(), None);
+        }
+        self.active = Some(ActiveStroke { layer, style, bounds: IRect::EMPTY, pencil: false, second, within });
+    }
+
+    /// Tells the log of a stroke of the kinds that take the most memory (a second brush's, paint
+    /// laid in place, a grain, a blend mode, burnt edges, a locked layer) beginning (or, with the
+    /// place it `reached`, ending) on a big canvas, and what the canvas and the app hold then. When
+    /// the system ends the app for want of memory the app can say nothing, but the last lines of the
+    /// log (Help → Share log) show what was being drawn. Told when the kind of stroke changes and
+    /// at most every half minute otherwise, so that a long session doesn't fill the log.
+    fn note_stroke(&self, style: &StrokeStyle, dual: bool, reached: Option<IRect>) {
+        let Some((kind, names)) = stroke_kind(self.width, self.height, style, dual) else {
+            return;
+        };
+        static BEGUN: Mutex<Option<(u32, std::time::Instant)>> = Mutex::new(None);
+        static ENDED: Mutex<Option<(u32, std::time::Instant)>> = Mutex::new(None);
+        if !note_due(if reached.is_some() { &ENDED } else { &BEGUN }, kind) {
+            return;
+        }
+        let held = self.texture_bytes() >> 20;
+        let app = resident_mib().map_or_else(String::new, |mib| format!(", the app {mib} MiB"));
+        match reached {
+            None => log::info!(
+                "a stroke begins on a {} x {} canvas of {} layers: {names}; its textures take {held} MiB{app}",
+                self.width,
+                self.height,
+                self.layers.len()
+            ),
+            Some(rect) => log::info!(
+                "a stroke ends ({names}), reaching {} x {} px; the canvas's textures take {held} MiB{app}",
+                rect.width(),
+                rect.height()
+            ),
         }
     }
 
@@ -3221,6 +3300,7 @@ impl Canvas {
         if let Some(active) = self.active.take() {
             self.last_ended = Some((active.bounds, active.style.in_place()));
             if !self.measuring {
+                self.note_stroke(&active.style, active.second.is_some(), Some(active.bounds));
                 self.ops.push(Op::Commit(active));
             }
         }
@@ -3771,6 +3851,32 @@ impl Canvas {
         }
     }
 
+    /// What the caches may take, in bytes, while every layer fits (see [`CACHES_MOST`]); past it
+    /// they are made only for an artwork of more layers than the budget allows.
+    pub fn set_caches_most(&mut self, bytes: u64) {
+        self.caches_most = bytes;
+        self.let_go_caches(true);
+    }
+
+    /// Whether a layer of this canvas is more than [`HUGE_LAYER`]: what is kept only to be
+    /// quicker next time (a spare texture, the scratch texture) is let go after each edit's save
+    /// (see [`Canvas::let_go_of_spares`]).
+    pub fn is_huge(&self) -> bool {
+        layer_is_huge(self.width, self.height)
+    }
+
+    /// Whether the caches (four layers' textures) are left out: they would take more than
+    /// [`Canvas::set_caches_most`] and every layer fits (so none has to be parked, which they are
+    /// for), the composite going without them.
+    fn caches_not_worth(&self, doc: &Document) -> bool {
+        caches_left_out(
+            (self.width, self.height),
+            self.caches_most,
+            doc.pixel_layer_ids().count(),
+            procraft_engine::document::layer_cap_for(self.width, self.height),
+        )
+    }
+
     /// Lets the caches go (and any remake of them, with `remake`), their textures kept for the
     /// next.
     fn let_go_caches(&mut self, remake: bool) {
@@ -4257,6 +4363,7 @@ impl Canvas {
     ) -> Option<Transforming> {
         let layer = self.layers.get(&id)?;
         let before = self.spare_before.take().unwrap_or_else(|| {
+            note_allocation("texture", "transform source", u64::from(self.width) * u64::from(self.height) * 4);
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("transform source"),
                 size: extent(self.width, self.height),
@@ -4561,15 +4668,7 @@ impl Canvas {
         // ends. Too few passes and none of it is written: the stroke, started again, comes out
         // with nothing (a stamp cut into windows takes more uniforms: `smudge.rs` makes room)
         let held = self.smudge.as_ref().map_or(0, |s| s.pending.len() as u64);
-        let (smudge_count, wet_count) = ops.iter().fold((2 * held + 1, held + 1), |(slots, passes), op| match op {
-            Op::Stamps { second: true, .. } => (slots + 1, passes),
-            Op::Stamps { instances, style, .. } if style.in_place() => {
-                let stamps = instances.len() as u64;
-                (slots + 2 * stamps + 1, passes + stamps)
-            }
-            Op::Commit(stroke) if stroke.style.in_place() => (slots + 2, passes),
-            _ => (slots, passes),
-        });
+        let (smudge_count, wet_count) = piece_uniform_counts(&ops, self.full(), self.work_at_once, held);
         let smudge_count = smudge_count * SMUDGE_UNIFORM_SIZE.div_ceil(SLOT);
         if smudge_count > self.smudge_capacity {
             self.smudge_capacity = smudge_count.next_power_of_two();
@@ -4650,13 +4749,7 @@ impl Canvas {
                 }
                 Op::ClearSecond(second) => {
                     self.queued_second = Some(second);
-                    let (_, view) = self.second_stroke.get(device);
-                    drop(render_pass(
-                        &mut encoder,
-                        "second clear",
-                        view,
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    ));
+                    self.second_stroke.let_go();
                 }
                 Op::Stamps { instances, style, clear, pencil, second, .. } => {
                     let count = u32::try_from(instances.len()).unwrap_or(u32::MAX);
@@ -4665,6 +4758,31 @@ impl Canvas {
                     let (grain, grain_scale, grain_depth) =
                         style.moving_grain().map_or((-1, 1.0, 0.0), |(g, s, d)| (g as i32, s, d));
                     let own_grain = self.full_grain_bind(device, &style);
+                    // the parts of its bounds a dual brush's second is laid over one at a time
+                    let mut second_parts: Option<Vec<IRect>> = None;
+                    if second {
+                        let full = self.full();
+                        let bounds = instances.iter().fold(IRect::EMPTY, |bounds, s| {
+                            let at = procraft_engine::geom::Vec2::new(s.center[0], s.center[1]);
+                            let reach = (s.radius.max(0.25) + 1.0) * s.roundness.max(1.0) * std::f32::consts::SQRT_2;
+                            bounds.union(IRect::around(at, reach).intersect(full))
+                        });
+                        // paint laid by a rule is laid over all of its bounds at once; the rest a
+                        // part of them at a time, so that what the first stroke has there, kept aside
+                        // while the second's stamps are laid over it, is a part's and not the whole
+                        // bounds' (163 MiB for a long stroke on a 10000 x 10000 canvas)
+                        let by_rule = by_rule(style.rendering).is_some() && count > 0;
+                        let part_bytes = (!by_rule).then_some(self.second_part_bytes);
+                        self.second_stroke.grow(device, &mut encoder, bounds, full, part_bytes);
+                        if let (false, Some(part_bytes)) = (self.second_stroke.direct, part_bytes) {
+                            self.second_stroke.clear_window(device, &mut encoder, clear);
+                            let rows = part_rows(bounds.width(), part_bytes).min(bounds.height());
+                            self.second_stroke.keep_room_for(bounds.width(), rows);
+                            second_parts = Some(bands(bounds, rows).collect());
+                        } else {
+                            self.second_stroke.stage(device, &mut encoder, &self.stroke, clear, bounds);
+                        }
+                    }
                     let offset = uniforms.push(&StampUniform {
                         canvas_size: [self.width as f32, self.height as f32],
                         hardness: style.hardness.clamp(0.0, 1.0),
@@ -4684,7 +4802,11 @@ impl Canvas {
                         tip_kind: style.tip_kind as u32,
                         secondary: [style.secondary[0], style.secondary[1], style.secondary[2], 1.0],
                     });
-                    let load = if clear { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
+                    let load = if clear && (!second || self.second_stroke.direct) {
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    } else {
+                        wgpu::LoadOp::Load
+                    };
                     // a stroke building up gradually or towards its transfer takes its rule pixel
                     // by pixel
                     let rule = by_rule(style.rendering);
@@ -4697,7 +4819,8 @@ impl Canvas {
                         }));
                     }
                     let (texture, target) = match (&self.pencil, pencil) {
-                        _ if second => self.second_stroke.get(device),
+                        _ if second && self.second_stroke.direct => self.second_stroke.get(device),
+                        _ if second => (&self.stroke, &self.stroke_view),
                         (Some(mask), true) => (&mask.texture, &mask.view),
                         _ => (&self.stroke, &self.stroke_view),
                     };
@@ -4716,8 +4839,7 @@ impl Canvas {
                             rule,
                         );
                     } else {
-                        let mut pass = render_pass(&mut encoder, "stamps", target, load);
-                        if count > 0 {
+                        let lay = |pass: &mut wgpu::RenderPass<'_>| {
                             pass.set_pipeline(match style.rendering {
                                 Rendering::Strongest => &self.pipelines.stamp_max,
                                 _ => &self.pipelines.stamp,
@@ -4728,8 +4850,30 @@ impl Canvas {
                             let end = u64::from(next_instance) * size_of::<StampInstance>() as u64;
                             pass.set_vertex_buffer(0, self.stamp_buffer.slice(start..end));
                             pass.draw(0..6, 0..count);
+                        };
+                        if let Some(parts) = &second_parts {
+                            // each part: the first's pixels there kept aside and the second's put in
+                            // their place, the stamps laid over them (the pass is the canvas's whole
+                            // viewport, only cut to the part, so each pixel is rounded as it would be
+                            // in one pass), the result back into the second's and the first's put back
+                            for part in parts.iter().filter(|_| count > 0) {
+                                self.second_stroke.stage_part(device, &mut encoder, &self.stroke, *part);
+                                let mut pass = render_pass(&mut encoder, "stamps", target, load);
+                                scissor(&mut pass, *part);
+                                lay(&mut pass);
+                                drop(pass);
+                                self.second_stroke.finish_part(device, &mut encoder, &self.stroke, *part);
+                            }
+                        } else {
+                            let mut pass = render_pass(&mut encoder, "stamps", target, load);
+                            if count > 0 {
+                                lay(&mut pass);
+                            }
+                            drop(pass);
                         }
-                        drop(pass);
+                    }
+                    if second && second_parts.is_none() {
+                        self.second_stroke.finish(device, &mut encoder, &self.stroke);
                     }
                     // a dual brush's paint laid in place: put together again where the second went
                     if second && self.smudge.as_ref().is_some_and(|s| s.apart.is_some()) {
@@ -5655,9 +5799,7 @@ impl Canvas {
         if style.paints_in_place() {
             let Some(smudge) = self.smudge.as_mut() else { return };
             smudge.pending.extend(instances.iter().zip(wet).zip(times).map(|((s, w), t)| (*s, *w, *t)));
-            let key = |s: &(StampInstance, [f32; 8], Paced)| wet_pass(s.2.time_ms, style.preview);
-            let newest = smudge.pending.last().map(key);
-            let ready = smudge.pending.iter().take_while(|s| Some(key(s)) != newest).count();
+            let ready = ready_wet_stamps(&smudge.pending, style.preview);
             let ready: Vec<_> = smudge.pending.drain(..ready).collect();
             self.lay_wet(gpu, encoder, (params, passes), &ready, style);
             return;
@@ -5907,6 +6049,7 @@ impl Canvas {
             mode: 1,
             dual,
             dual_threshold,
+            second_origin: self.second_stroke.origin(),
             grain_once: if grain_once(&style) { 1.0 } else { 0.0 },
             laid_apart: 2,
             ..smudge_uniform(&bytemuck::Zeroable::zeroed(), &style, rect, (self.width, self.height))
@@ -6119,6 +6262,7 @@ impl Canvas {
             self.smudge = None;
             return;
         }
+        note_allocation("texture", "undo (smudge)", u64::from(rect.width()) * u64::from(rect.height()) * 4);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("undo"),
             size: extent(rect.width(), rect.height()),
@@ -6176,44 +6320,53 @@ impl Canvas {
             match (stroke.style.tool, laid || locked || stroke.style.blend != 0 || burns || stroke.style.luminance) {
                 (StrokeTool::Paint | StrokeTool::Laid, true) => {
                     // recolour where the layer has alpha, or blend by a mode or burn edges (which
-                    // read the layer): into scratch, then back
-                    let offset = uniforms.push(
-                        &LayerUniform {
-                            opacity: 1.0,
-                            stroke_mode: match (laid, locked) {
-                                (true, _) => STROKE_LAID,
-                                (_, true) => STROKE_PAINT_LOCKED,
-                                _ => STROKE_PAINT,
-                            },
-                            stroke_opacity: opacity,
-                            scaled,
-                            ..Default::default()
-                        }
-                        .with_grain(Some(&stroke.style))
-                        .with_dual(Some(&stroke)),
-                    );
+                    // read the layer): a band of the layer at a time into the band texture, then
+                    // back. Each pixel comes from the layer's and the stroke's own, so the bands
+                    // give what the whole at once would (a pass can't read the layer it draws
+                    // into, which is why the pixels go aside at all).
+                    let uniform = LayerUniform {
+                        opacity: 1.0,
+                        stroke_mode: match (laid, locked) {
+                            (true, _) => STROKE_LAID,
+                            (_, true) => STROKE_PAINT_LOCKED,
+                            _ => STROKE_PAINT,
+                        },
+                        stroke_opacity: opacity,
+                        scaled,
+                        ..Default::default()
+                    }
+                    .with_grain(Some(&stroke.style))
+                    .with_dual(Some(&stroke), self.second_stroke.origin());
                     if let Some(layer) = self.layers.get(&stroke.layer) {
                         let bind = quad(&layer.view);
-                        let (scratch, scratch_view) = self.scratch.get(device);
-                        let mut pass = render_pass(encoder, "commit locked", scratch_view, wgpu::LoadOp::Load);
-                        pass.set_pipeline(&self.pipelines.commit_locked);
-                        scissor(&mut pass, rect);
-                        pass.set_bind_group(0, &bind, &[]);
-                        pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-                        pass.draw(0..3, 0..1);
-                        drop(pass);
-                        encoder.copy_texture_to_texture(
-                            copy_at(scratch, rect.x0, rect.y0),
-                            copy_at(&layer.texture, rect.x0, rect.y0),
-                            extent(rect.width(), rect.height()),
-                        );
+                        let (band_texture, band_view) = self.band.get(device);
+                        for band in bands(rect, self.band_rows) {
+                            let offset = uniforms.push(&LayerUniform { target_origin: [band.x0, band.y0], ..uniform });
+                            let mut pass = render_pass(
+                                encoder,
+                                "commit locked",
+                                band_view,
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            );
+                            pass.set_pipeline(&self.pipelines.commit_locked);
+                            scissor(&mut pass, IRect::from_size(band.width(), band.height()));
+                            pass.set_bind_group(0, &bind, &[]);
+                            pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+                            pass.draw(0..3, 0..1);
+                            drop(pass);
+                            encoder.copy_texture_to_texture(
+                                copy_at(band_texture, 0, 0),
+                                copy_at(&layer.texture, band.x0, band.y0),
+                                extent(band.width(), band.height()),
+                            );
+                        }
                     }
                 }
                 (tool, _) => {
                     let offset = uniforms.push(
                         &LayerUniform { opacity: 1.0, stroke_opacity: opacity, scaled, ..Default::default() }
                             .with_grain(Some(&stroke.style))
-                            .with_dual(Some(&stroke)),
+                            .with_dual(Some(&stroke), self.second_stroke.origin()),
                     );
                     let dual =
                         (stroke.second.is_some() || stroke.style.full_grain.is_some()).then(|| quad(&self.stroke_view));
@@ -6553,21 +6706,25 @@ impl Canvas {
             self.restore_all(gpu, [s.layer], true);
             let rect = s.rect.intersect(self.full());
             if let Some(layer) = self.layers.get(&s.layer).filter(|_| rect == s.rect && !rect.is_empty()) {
-                // swapped through the scratch texture: the layer's pixels there go into the step's
-                // own texture as the step back, nothing made
-                let (scratch, _) = self.scratch.get(device);
-                let size = extent(rect.width(), rect.height());
-                encoder.copy_texture_to_texture(
-                    copy_at(&layer.texture, rect.x0, rect.y0),
-                    copy_at(scratch, 0, 0),
-                    size,
-                );
-                encoder.copy_texture_to_texture(
-                    copy_at(&s.texture, 0, 0),
-                    copy_at(&layer.texture, rect.x0, rect.y0),
-                    size,
-                );
-                encoder.copy_texture_to_texture(copy_at(scratch, 0, 0), copy_at(&s.texture, 0, 0), size);
+                // swapped through the band texture, a band at a time: the layer's pixels there go
+                // into the step's own texture as the step back, nothing made (the whole canvas's
+                // size of scratch, once, was the first undo's cost: 381 MiB at 10000 x 10000)
+                let (band_texture, _) = self.band.get(device);
+                for band in bands(rect, self.band_rows) {
+                    let size = extent(band.width(), band.height());
+                    let at = band.y0 - rect.y0;
+                    encoder.copy_texture_to_texture(
+                        copy_at(&layer.texture, band.x0, band.y0),
+                        copy_at(band_texture, 0, 0),
+                        size,
+                    );
+                    encoder.copy_texture_to_texture(
+                        copy_at(&s.texture, 0, at),
+                        copy_at(&layer.texture, band.x0, band.y0),
+                        size,
+                    );
+                    encoder.copy_texture_to_texture(copy_at(band_texture, 0, 0), copy_at(&s.texture, 0, at), size);
+                }
                 pixels.push(s);
             } else if let Some(layer) = self.layers.get(&s.layer) {
                 if let Some(current) = self.snapshot(device, encoder, s.layer, s.rect) {
@@ -7148,7 +7305,8 @@ impl Canvas {
         let device = &gpu.device;
         let live = self.live_items(doc).filter(|_| self.cache_composites);
         // nothing below or above what is worked on: no picture of it would save any compositing
-        let alone = live.as_ref().is_some_and(|(tops, live)| live.start == 0 && live.end >= tops.len());
+        let alone = live.as_ref().is_some_and(|(tops, live)| live.start == 0 && live.end >= tops.len())
+            || (live.is_some() && self.caches_not_worth(doc));
         if alone {
             self.remake = None;
         }
@@ -7676,6 +7834,9 @@ impl Canvas {
                 1 + self.transform_more.len() + added
             }
             Op::FilterSet(_) | Op::PluginFilter(_) => FILTER_SLOTS,
+            // a stroke laid by a mode, with burnt edges or on a locked layer takes one for each
+            // band of its bounds (see [`Canvas::band`])
+            Op::Commit(stroke) => 2 + bands(stroke.bounds.intersect(self.full()), self.band_rows).count(),
             _ => 2,
         }
     }
@@ -7979,7 +8140,7 @@ impl Canvas {
             ..Default::default()
         }
         .with_grain(stroke.as_ref().map(|s| &s.style))
-        .with_dual(stroke.as_ref());
+        .with_dual(stroke.as_ref(), self.second_stroke.origin());
         let mask_view = mask_view.unwrap_or(&self.stroke_view);
         self.draw_onto(
             device,
@@ -9261,7 +9422,9 @@ impl Canvas {
         all.extend(self.tip_backup.as_ref());
         all.extend(self.composite_second.made());
         all.extend(self.scratch.made());
+        all.extend(self.band.made());
         all.extend(self.second_stroke.made());
+        all.extend(self.second_stroke.backup.made());
         all.extend(self.groups.iter().flat_map(|(pair, _)| pair));
         all.extend(self.clip_group.made().into_iter().chain(self.clip_group_second.made()));
         all.push(self.everything.texture());
@@ -9910,6 +10073,7 @@ fn region_copy(
     source: &wgpu::Texture,
     rect: IRect,
 ) -> wgpu::Texture {
+    note_allocation("texture", "undo", u64::from(rect.width()) * u64::from(rect.height()) * 4);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("undo"),
         size: extent(rect.width(), rect.height()),
@@ -10059,6 +10223,53 @@ fn without_passing_tips(ops: Vec<Op>) -> Vec<Op> {
     kept
 }
 
+/// Uniforms are reused after each submission. Count the largest piece using the same
+/// boundary as `render`, allowing for a partially filled wet pass arriving from the prior piece.
+fn piece_uniform_counts(ops: &[Op], full: IRect, most: u64, held: u64) -> (u64, u64) {
+    let holds_pending = held > 0
+        || ops.iter().any(|op| {
+            matches!(op, Op::Stamps { second: false, style, .. }
+            if style.paints_in_place())
+        });
+    let carried = if holds_pending { held.max(WET_PASS_MOST as u64 - 1) } else { 0 };
+    let base = (2 * carried + 1, carried + 1);
+    let (mut slots, mut passes) = base;
+    let (mut max_slots, mut max_passes) = base;
+    let mut recorded = 0u64;
+    for op in ops {
+        if let Op::Stamps { instances, style, second, .. } = op {
+            let work = stamps_work(instances, full, style.in_place() && !second);
+            if recorded > 0 && recorded.saturating_add(work) > most {
+                max_slots = max_slots.max(slots);
+                max_passes = max_passes.max(passes);
+                (slots, passes) = base;
+                recorded = 0;
+            }
+            recorded = recorded.saturating_add(work);
+        }
+        match op {
+            Op::Stamps { second: true, .. } => slots += 1,
+            Op::Stamps { instances, style, .. } if style.in_place() => {
+                let stamps = instances.len() as u64;
+                slots += 2 * stamps + 1;
+                passes += stamps;
+            }
+            Op::Commit(stroke) if stroke.style.in_place() => slots += 2,
+            _ => {}
+        }
+    }
+    (max_slots.max(slots), max_passes.max(passes))
+}
+
+/// Only the last incomplete pass can change when more input arrives. Preserve every
+/// preceding run, including when timestamps return to an earlier frame.
+fn ready_wet_stamps(stamps: &[(StampInstance, [f32; 8], Paced)], preview: bool) -> usize {
+    let Some(last) = stamps.last() else { return 0 };
+    let frame = wet_pass(last.2.time_ms, preview);
+    let start = stamps.iter().rposition(|s| wet_pass(s.2.time_ms, preview) != frame).map_or(0, |i| i + 1);
+    stamps.len() - (stamps.len() - start) % WET_PASS_MOST
+}
+
 /// The work of `stamps` on a canvas `full` (see [`stamp_work`]).
 fn stamps_work(stamps: &[StampInstance], full: IRect, in_place: bool) -> u64 {
     stamps.iter().fold(0, |work, s| work.saturating_add(stamp_work(s, full, in_place)))
@@ -10122,12 +10333,82 @@ fn cropped(pixels: &[u8], width: u32, rect: IRect) -> Vec<u8> {
     out
 }
 
+/// Bytes from which a texture or buffer being made is told in the log (see [`note_allocation`]):
+/// what could end the app by itself on a phone, not each of the many small ones.
+const NOTED_BYTES: u64 = 64 << 20;
+
+/// Tells the log of a big texture or buffer about to be made, as `bytes`. When the system ends the
+/// app for want of memory the app can say nothing, but the last lines of the log (Help → Share
+/// log) show what was being made, and how big.
+pub(crate) fn note_allocation(kind: &str, label: &str, bytes: u64) {
+    if bytes >= NOTED_BYTES {
+        log::info!("GPU memory: making {kind} \"{label}\" of {} MiB", bytes >> 20);
+    }
+}
+
+/// Pixels a canvas has from which its strokes are told in the log (see [`Canvas::note_stroke`]):
+/// 4096 x 4096, where a canvas's textures begin to take gigabytes.
+const NOTED_CANVAS: u64 = 4096 * 4096;
+
+/// How long after a note of a kind of stroke another of the same kind is made.
+const NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What kind of stroke on a `width` x `height` canvas takes memory worth telling the log of: its
+/// kinds as bits, and as words; none for a canvas below [`NOTED_CANVAS`] or a plain stroke.
+fn stroke_kind(width: u32, height: u32, style: &StrokeStyle, dual: bool) -> Option<(u32, String)> {
+    if u64::from(width) * u64::from(height) < NOTED_CANVAS {
+        return None;
+    }
+    let kinds = [
+        (dual, "dual brush"),
+        (style.in_place(), "paint laid in place (wet or smudge)"),
+        (style.grain.is_some() || style.full_grain.is_some(), "grain"),
+        (style.blend != 0, "blend mode"),
+        (style.burnt_edges > 0.0, "burnt edges"),
+        (style.preserve_alpha, "locked layer"),
+    ];
+    let bits = kinds.iter().enumerate().fold(0u32, |bits, (i, (on, _))| bits | (u32::from(*on) << i));
+    let names: Vec<&str> = kinds.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect();
+    (bits != 0).then(|| (bits, names.join(", ")))
+}
+
+/// Whether a note of `kind` is due after the one `last` holds (its kind and when): of another kind,
+/// or [`NOTE_EVERY`] ago. Makes `last` this one if it is.
+fn note_due(last: &Mutex<Option<(u32, std::time::Instant)>>, kind: u32) -> bool {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    let due = last.is_none_or(|(was, at)| was != kind || at.elapsed() >= NOTE_EVERY);
+    if due {
+        *last = Some((kind, std::time::Instant::now()));
+    }
+    due
+}
+
+/// What the app holds in memory now, MiB, where the system tells (Linux, so Android).
+fn resident_mib() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let kib: u64 =
+            status.lines().find_map(|line| line.strip_prefix("VmRSS:"))?.split_whitespace().next()?.parse().ok()?;
+        Some(kib >> 10)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        None
+    }
+}
+
 fn texture(device: &wgpu::Device, label: &str, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
     // where the GPU's block compression loses parts of a picture redrawn a part at a time (Mali),
     // a texture that can be a storage one is kept uncompressed
     let uncompressed = crate::textures_uncompressed() && format == wgpu::TextureFormat::Rgba8Unorm;
     #[cfg(test)]
     let width = if tests::fails(label) { device.limits().max_texture_dimension_2d + 1 } else { width };
+    note_allocation(
+        "texture",
+        label,
+        u64::from(width) * u64::from(height) * u64::from(format.block_copy_size(None).unwrap_or(4)),
+    );
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: extent(width, height),
@@ -10448,6 +10729,245 @@ impl OnDemand {
     }
 }
 
+/// Bytes a band of the canvas takes at most (see [`Canvas::band`]). A stroke laid by a blend mode,
+/// with burnt edges, or on a locked layer, and an undo or redo, go through the canvas a band at a
+/// time; each went through a copy of the whole of it (381 MiB at 10000 x 10000).
+const BAND_BYTES: u64 = 32 << 20;
+
+/// How many rows of a `width` x `height` canvas a band holds: as many as take [`BAND_BYTES`] at
+/// most, and at least one, and no more than the canvas has (a small canvas's band is all of it).
+fn band_rows(width: u32, height: u32) -> u32 {
+    let row = u64::from(width.max(1)) * u64::from(LAYER_FORMAT.block_copy_size(None).unwrap_or(4));
+    u32::try_from(BAND_BYTES / row).unwrap_or(u32::MAX).clamp(1, height.max(1))
+}
+
+/// How many rows of `width` pixels the first stroke's pixels kept aside at once take `bytes` at
+/// most (at least one): a dual brush's second is laid over its bounds that many rows at a time.
+fn part_rows(width: u32, bytes: u64) -> u32 {
+    let row = u64::from(width.max(1)) * u64::from(STROKE_FORMAT.block_copy_size(None).unwrap_or(8));
+    u32::try_from(bytes / row).unwrap_or(u32::MAX).max(1)
+}
+
+/// `rect` as bands of `rows` rows at most, top to bottom (none for an empty one).
+fn bands(rect: IRect, rows: u32) -> impl Iterator<Item = IRect> {
+    let rows = i32::try_from(rows.max(1)).unwrap_or(i32::MAX);
+    (rect.y0..rect.y1).step_by(rows as usize).map(move |y| IRect {
+        x0: rect.x0,
+        y0: y,
+        x1: rect.x1,
+        y1: y.saturating_add(rows).min(rect.y1),
+    })
+}
+
+/// A dual brush's second stored only around its painted bounds. Stamps still render
+/// through the original full-canvas viewport: changing that viewport changes interpolation
+/// rounding. Save the first stroke's affected pixels, draw the second there, then restore them.
+struct StrokeWindow {
+    bounds: IRect,
+    pixels: OnDemand,
+    backup: OnDemand,
+    staged: IRect,
+    /// Once the window and its backup cost a whole canvas, use the original target.
+    direct: bool,
+}
+
+impl StrokeWindow {
+    fn new() -> Self {
+        Self {
+            bounds: IRect::EMPTY,
+            pixels: OnDemand::new("second stroke", 1, 1, STROKE_FORMAT),
+            backup: OnDemand::new("second stroke backup", 1, 1, STROKE_FORMAT),
+            staged: IRect::EMPTY,
+            direct: false,
+        }
+    }
+
+    fn origin(&self) -> [i32; 2] {
+        [self.bounds.x0, self.bounds.y0]
+    }
+
+    fn get<'a>(&'a self, device: &wgpu::Device) -> (&'a wgpu::Texture, &'a wgpu::TextureView) {
+        self.pixels.get(device)
+    }
+
+    fn made(&self) -> Option<&wgpu::Texture> {
+        self.pixels.made()
+    }
+
+    fn let_go(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Grown to hold `bounds` (the stamps about to be laid), with `part_bytes` of the first's pixels
+    /// kept aside at once when they are laid a part of their bounds at a time (see
+    /// [`StrokeWindow::stage_part`]), else all of those under `bounds`.
+    fn grow(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        bounds: IRect,
+        full: IRect,
+        part_bytes: Option<u64>,
+    ) {
+        let bounds = bounds.intersect(full);
+        if bounds.is_empty() || self.direct {
+            return;
+        }
+        let needed = self.bounds.union(bounds);
+        let mut grown = IRect {
+            x0: needed.x0 / 256 * 256,
+            y0: needed.y0 / 256 * 256,
+            x1: ((needed.x1 + 255) / 256 * 256).min(full.x1),
+            y1: ((needed.y1 + 255) / 256 * 256).min(full.y1),
+        };
+        // what staging `bounds` keeps aside
+        let kept_rows =
+            part_bytes.map_or(bounds.height(), |bytes| bounds.height().min(part_rows(bounds.width(), bytes)));
+        let backup = if self.backup.width < bounds.width() || self.backup.height < kept_rows {
+            u64::from(bounds.width()) * u64::from(kept_rows)
+        } else {
+            u64::from(self.backup.width) * u64::from(self.backup.height)
+        };
+        if u64::from(grown.width()) * u64::from(grown.height()) + backup
+            >= u64::from(full.width()) * u64::from(full.height())
+        {
+            grown = full;
+            self.direct = true;
+            self.backup = OnDemand::new("second stroke backup", 1, 1, STROKE_FORMAT);
+        }
+        if grown == self.bounds {
+            return;
+        }
+        let next = OnDemand::new("second stroke", grown.width(), grown.height(), STROKE_FORMAT);
+        if !self.bounds.is_empty()
+            && let Some(old) = self.pixels.made()
+        {
+            encoder.copy_texture_to_texture(
+                copy_at(old, 0, 0),
+                copy_at(next.get(device).0, self.bounds.x0 - grown.x0, self.bounds.y0 - grown.y0),
+                extent(self.bounds.width(), self.bounds.height()),
+            );
+        }
+        self.pixels = next;
+        self.bounds = grown;
+    }
+
+    fn stage(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        stroke: &wgpu::Texture,
+        clear: bool,
+        rect: IRect,
+    ) {
+        if self.direct {
+            return;
+        }
+        self.staged = rect;
+        let (pixels, view) = self.pixels.get(device);
+        if clear {
+            drop(render_pass(encoder, "second clear", view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
+        }
+        if rect.is_empty() {
+            return;
+        }
+        if self.backup.width < rect.width() || self.backup.height < rect.height() {
+            self.backup = OnDemand::new("second stroke backup", rect.width(), rect.height(), STROKE_FORMAT);
+        }
+        let size = extent(rect.width(), rect.height());
+        encoder.copy_texture_to_texture(
+            copy_at(stroke, rect.x0, rect.y0),
+            copy_at(self.backup.get(device).0, 0, 0),
+            size,
+        );
+        encoder.copy_texture_to_texture(
+            copy_at(pixels, rect.x0 - self.bounds.x0, rect.y0 - self.bounds.y0),
+            copy_at(stroke, rect.x0, rect.y0),
+            size,
+        );
+    }
+
+    /// The window cleared if `clear` (the second's stroke begins again), its stamps laid by parts:
+    /// nothing is staged, [`StrokeWindow::stage_part`] stages each part as it comes.
+    fn clear_window(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, clear: bool) {
+        self.staged = IRect::EMPTY;
+        if clear {
+            let (_, view) = self.pixels.get(device);
+            drop(render_pass(encoder, "second clear", view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
+        }
+    }
+
+    /// Room for the first stroke's pixels under parts `width` by `rows` (made when first used).
+    fn keep_room_for(&mut self, width: u32, rows: u32) {
+        if rows > 0 && (self.backup.width < width || self.backup.height < rows) {
+            self.backup = OnDemand::new("second stroke backup", width, rows, STROKE_FORMAT);
+        }
+    }
+
+    /// Before the second's stamps are laid over `part`: the first stroke's pixels there kept aside
+    /// (in the room [`StrokeWindow::keep_room_for`] made) and the second's own put in their place.
+    fn stage_part(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        stroke: &wgpu::Texture,
+        part: IRect,
+    ) {
+        let size = extent(part.width(), part.height());
+        let (pixels, _) = self.pixels.get(device);
+        encoder.copy_texture_to_texture(
+            copy_at(stroke, part.x0, part.y0),
+            copy_at(self.backup.get(device).0, 0, 0),
+            size,
+        );
+        encoder.copy_texture_to_texture(
+            copy_at(pixels, part.x0 - self.bounds.x0, part.y0 - self.bounds.y0),
+            copy_at(stroke, part.x0, part.y0),
+            size,
+        );
+    }
+
+    /// After the stamps are laid over `part`: what the stroke texture has there is the second's
+    /// again, and the first stroke's pixels are put back.
+    fn finish_part(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        stroke: &wgpu::Texture,
+        part: IRect,
+    ) {
+        let size = extent(part.width(), part.height());
+        encoder.copy_texture_to_texture(
+            copy_at(stroke, part.x0, part.y0),
+            copy_at(self.get(device).0, part.x0 - self.bounds.x0, part.y0 - self.bounds.y0),
+            size,
+        );
+        encoder.copy_texture_to_texture(
+            copy_at(self.backup.get(device).0, 0, 0),
+            copy_at(stroke, part.x0, part.y0),
+            size,
+        );
+    }
+
+    fn finish(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, stroke: &wgpu::Texture) {
+        let rect = self.staged;
+        if rect.is_empty() || self.direct {
+            return;
+        }
+        let size = extent(rect.width(), rect.height());
+        encoder.copy_texture_to_texture(
+            copy_at(stroke, rect.x0, rect.y0),
+            copy_at(self.get(device).0, rect.x0 - self.bounds.x0, rect.y0 - self.bounds.y0),
+            size,
+        );
+        encoder.copy_texture_to_texture(
+            copy_at(self.backup.get(device).0, 0, 0),
+            copy_at(stroke, rect.x0, rect.y0),
+            size,
+        );
+    }
+}
+
 /// Buffers that pixels go to the GPU through, written while mapped and copied in a command
 /// encoder's order, then mapped again for the next upload once the GPU is done with them:
 /// `queue.write_texture` makes a buffer for every write, which for a layer the canvas's size took
@@ -10527,6 +11047,19 @@ struct Caches {
     above_views: [wgpu::TextureView; 2],
     above_items: Vec<LayerId>,
     above_key: u64,
+}
+
+/// Whether a layer of a canvas `width` x `height` takes more than [`HUGE_LAYER`].
+fn layer_is_huge(width: u32, height: u32) -> bool {
+    u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4) > HUGE_LAYER
+}
+
+/// Whether the caches of a canvas `size` across are left out: their four textures would take more
+/// than `most` bytes, and its `layers` are no more than the `cap` the budget allows (so all are
+/// kept, none parked, which is what caches are for).
+fn caches_left_out(size: (u32, u32), most: u64, layers: usize, cap: usize) -> bool {
+    let caches = u64::from(size.0).saturating_mul(u64::from(size.1)).saturating_mul(16);
+    caches > most && layers <= cap
 }
 
 /// How many layers a render reads back to park, at most, and how long it goes on reading them
@@ -11306,6 +11839,38 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_canvas_of_a_layer_past_128_mib_is_huge() {
+        assert!(layer_is_huge(10_000, 10_000));
+        assert!(layer_is_huge(8192, 8192));
+        assert!(layer_is_huge(6000, 6000));
+        assert!(!layer_is_huge(5792, 5792));
+        assert!(!layer_is_huge(4096, 4096));
+        assert!(!layer_is_huge(2048, 2048));
+        assert!(!layer_is_huge(1, 1));
+        // no overflow at the most a canvas is
+        assert!(layer_is_huge(u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn caches_are_left_out_only_where_they_take_too_much_and_every_layer_fits() {
+        let most = CACHES_MOST;
+        // a 10000 x 10000 canvas's four textures are 1.5 GB: left out for any number of layers
+        // up to what the budget allows, made past that (for the layers parked then)
+        assert!(caches_left_out((10_000, 10_000), most, 2, 5));
+        assert!(caches_left_out((10_000, 10_000), most, 5, 5));
+        assert!(!caches_left_out((10_000, 10_000), most, 6, 5));
+        // 4096 x 4096 takes exactly what may be given; a phone's usual canvases, much less
+        assert!(!caches_left_out((4096, 4096), most, 3, 100));
+        assert!(!caches_left_out((4000, 3000), most, 30, 100));
+        assert!(!caches_left_out((2048, 2048), most, 30, 100));
+        assert!(caches_left_out((4097, 4096), most, 3, 100));
+        // no limit: made as before
+        assert!(!caches_left_out((10_000, 10_000), u64::MAX, 2, 5));
+        // no overflow at the most a canvas could be
+        assert!(caches_left_out((u32::MAX, u32::MAX), most, 1, 1));
+    }
 
     /// Pictures of every size up to a few dozen, painted in patches with clear between (as a
     /// layer is), the shrunken ones and the painted bounds as the old pixel-at-a-time ways give.

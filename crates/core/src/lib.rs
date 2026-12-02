@@ -21,6 +21,7 @@ mod brush_files;
 mod brush_libraries;
 mod brush_library;
 mod brush_pictures;
+mod brush_report;
 mod brushes;
 mod bundled;
 mod clipboard;
@@ -44,6 +45,7 @@ mod host;
 mod hues;
 mod interface_size;
 mod keys;
+mod latency;
 #[cfg(target_os = "ios")]
 mod layer;
 mod layer_ops;
@@ -82,6 +84,7 @@ mod side_slider;
 mod sound_file;
 mod stroke_sound;
 mod studio;
+mod supplied_pictures;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -126,6 +129,7 @@ pub use brush_files::BrushEngines;
 pub use brush_files::{BrushesRead, OTHER_BRUSH_EXTENSIONS, ReadBrushes, is_brush_zip, read_any_brushes, read_brushes};
 pub use brush_libraries::BrushLibraryInfo;
 pub use brush_library::prepare_brushes;
+pub use brush_report::{BrushReport, ImportReport, Note};
 pub use brushes::{BrushInfo, BrushSetInfo, RecentBrush};
 pub use colour::{
     cmyk_profiles, color_profiles, colours_in_p3, convert_color, import_profile, is_cmyk_profile, set_profile_folder,
@@ -203,6 +207,7 @@ pub use studio::{
     SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source, slider_extras,
     small_source, source_from_copy, source_from_picture, source_library, source_size,
 };
+pub use supplied_pictures::Offered;
 pub use text::{TextAlignment, TextDraw, TextDrawn, TextInfo, TextRunInfo, TextSide};
 pub use text_draw::{
     TextPicture, TextTypeface, add_system_text_fonts, add_text_font, add_text_font_file, draw_chosen_text, draw_text,
@@ -590,11 +595,18 @@ pub(crate) struct State {
     /// The drawing pad's strokes as drawn (pointer and input), drawn again when the brush changes;
     /// `None` on a canvas that keeps none.
     pub(crate) pad_strokes: Option<Vec<(PointerKind, Vec<PenSample>)>>,
+    /// Undo steps (as numbered by `Canvas::steps_made` when made) that go back and come again
+    /// together with the step made just before them: a selection moved by a transform goes back with
+    /// the pixels it moved, not as a step of its own.
+    pub(crate) joined_steps: std::collections::HashSet<u64>,
     /// The open stroke's brush engine wanting the pen again while it holds still (an airbrush):
     /// every how many ms, the pen as it last was, and when next.
     pub(crate) airbrush: Option<(f64, PenSample, f64)>,
     /// Brush files' grains at their own size.
     pub(crate) grain_store: grain_store::GrainStore,
+    /// What the last brush import came to, in a line or two, until it is told (see
+    /// `CanvasSession::take_import_report`).
+    pub(crate) import_report: Option<String>,
     /// Where the library was last kept or read whole, and what it held then (see
     /// `brush_library::Images::Told`): kept again only once that changes.
     pub(crate) library_kept: Option<(std::path::PathBuf, u64)>,
@@ -1203,12 +1215,16 @@ fn lay_stroke(
     second: Option<StrokeBuilder>,
     guide: &procraft_engine::guide::Guide,
 ) {
+    let started = std::time::Instant::now();
     if let Some(mut second) = second {
         canvas.replace_second_stamps(&guide::mirrored(guide, &second.finish()));
     }
     let drawn = builder.stamp_count();
     let for_good = if canvas.shows_tip() { builder.drawn_for_good() } else { None };
     let all = builder.finish();
+    let finished = started.elapsed();
+    let placing = std::time::Instant::now();
+    let mut again = false;
     if canvas.stroke_tool() == Some(StrokeTool::Smudge) || canvas.is_pencil() {
         canvas.add_stamps(&guide::mirrored(guide, all.get(drawn..).unwrap_or(&[])));
     } else if let Some(rest) = for_good.and_then(|stamps| all.strip_prefix(stamps.as_slice())) {
@@ -1216,8 +1232,12 @@ fn lay_stroke(
         canvas.add_stamps(&guide::mirrored(guide, rest));
     } else {
         canvas.replace_stamps(&guide::mirrored(guide, &all));
+        again = true;
     }
+    let placed = placing.elapsed();
+    let ending = std::time::Instant::now();
     canvas.end_stroke();
+    latency::laid(finished, placed, ending.elapsed(), all.len(), again);
 }
 
 pub(crate) struct Shared {
@@ -1604,8 +1624,10 @@ impl CanvasSession {
             projection_stop: false,
             frames: 0,
             pad_strokes: None,
+            joined_steps: std::collections::HashSet::new(),
             airbrush: None,
             grain_store: grain_store::GrainStore::default(),
+            import_report: None,
             library_kept: None,
             plugin_stepping: 0,
             engine_studio: None,
@@ -1774,7 +1796,10 @@ impl CanvasSession {
 
     /// A stroke starts: `samples` are its first input.
     pub fn stroke_begin(&self, pointer: PointerKind, samples: Vec<PenSample>) {
+        // (timed for the latency probe: latency.rs)
+        let (asked, handed) = (std::time::Instant::now(), latency::uptime_ms());
         let mut guard = self.shared.lock();
+        let locked = asked.elapsed();
         let st = &mut *guard;
         // a plugin's own artwork takes its strokes itself
         if st.plugin_touch(plugin_artwork::Phase::Down, &samples) {
@@ -1918,15 +1943,31 @@ impl CanvasSession {
             Some(second) => canvas.begin_dual_stroke(current, style, second),
             None => canvas.begin_stroke(current, style),
         }
-        draw_samples(canvas, &mut builder, second_builder.as_mut(), &canvas_samples, &st.doc.stroke_guide());
+        let inked = draw_samples(canvas, &mut builder, second_builder.as_mut(), &canvas_samples, &st.doc.stroke_guide());
         st.stroke = Some(builder);
         st.second = second_builder;
         self.shared.frame(st);
+        if st.pad_strokes.is_none()
+            && let Some(first) = samples.first()
+        {
+            let canvas_size = (st.doc.width(), st.doc.height());
+            latency::began(
+                || latency::describe(&brush, &format!("{pointer:?}"), diameter, canvas_size),
+                first.time_ms,
+                asked,
+                handed,
+                locked,
+                inked,
+                samples.len(),
+            );
+        }
     }
 
     /// More input for the stroke (including the samples batched in between).
     pub fn stroke_add(&self, samples: Vec<PenSample>) {
+        let (asked, handed) = (std::time::Instant::now(), latency::uptime_ms());
         let mut guard = self.shared.lock();
+        let locked = asked.elapsed();
         let st = &mut *guard;
         if st.plugin_touch(plugin_artwork::Phase::Moved, &samples) {
             self.shared.frame(st);
@@ -1959,9 +2000,13 @@ impl CanvasSession {
             recording.add(&canvas_samples);
         }
         let (Some(builder), Some(canvas)) = (st.stroke.as_mut(), st.canvas.as_mut()) else { return };
-        if draw_samples(canvas, builder, st.second.as_mut(), &canvas_samples, &st.doc.stroke_guide()) {
+        let inked = draw_samples(canvas, builder, st.second.as_mut(), &canvas_samples, &st.doc.stroke_guide());
+        if inked {
             st.redraw_painted_on();
             self.shared.frame(st);
+        }
+        if let Some(newest) = samples.last() {
+            latency::input(newest.time_ms, asked, handed, locked, inked, samples.len());
         }
     }
 
@@ -1991,6 +2036,7 @@ impl CanvasSession {
 
     /// The stroke ends (the pen or finger lifted) after `samples`.
     pub fn stroke_end(&self, samples: Vec<PenSample>) {
+        latency::ended();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.airbrush = None;
@@ -2028,7 +2074,11 @@ impl CanvasSession {
         let tells = !st.adjusting;
         let (Some(mut builder), Some(canvas)) = (st.stroke.take(), st.canvas.as_mut()) else { return };
         let mut second = st.second.take();
+        // (timed for the latency probe: latency.rs)
+        let lifting = std::time::Instant::now();
         lift_samples(canvas, &mut builder, second.as_mut(), &canvas_samples, &st.doc.stroke_guide());
+        let lifted = lifting.elapsed();
+        let closing = std::time::Instant::now();
         match st.recording.take() {
             // on a plugin's layer, handed to the plugin
             Some(mut recording) => {
@@ -2037,9 +2087,12 @@ impl CanvasSession {
             }
             None => close_stroke(canvas, builder, second, &st.doc.stroke_guide()),
         }
+        let closed = closing.elapsed();
+        let after = std::time::Instant::now();
         st.redraw_painted_on();
         st.bake_painted_on();
         st.remember_last_stroke();
+        latency::lifted(lifted, closed, after.elapsed());
         self.shared.frame(st);
         drop(guard);
         // plugins told it was kept, before the next touch is taken
@@ -2050,6 +2103,7 @@ impl CanvasSession {
 
     /// Drops the stroke (a second finger turned it into a gesture).
     pub fn stroke_cancel(&self) {
+        latency::cancelled();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.airbrush = None;
@@ -2429,6 +2483,14 @@ impl CanvasSession {
         // cloning, the source goes back to where it was before the stroke
         self.shared.lock().adjust.puck_step(true);
         self.edit(Canvas::undo);
+        // a step made along with the one before it (a selection moved by a transform) goes back with it
+        let joined = {
+            let st = self.shared.lock();
+            st.canvas.as_ref().and_then(Canvas::redo_step).is_some_and(|made| st.joined_steps.contains(&made))
+        };
+        if joined {
+            self.edit(Canvas::undo);
+        }
         self.shared.lock().canvas.as_ref().and_then(Canvas::redo_name)
     }
 
@@ -2472,7 +2534,16 @@ impl CanvasSession {
     fn redo_step(&self) -> Option<String> {
         self.shared.lock().adjust.puck_step(false);
         self.edit(Canvas::redo);
-        self.shared.lock().canvas.as_ref().and_then(Canvas::undo_name)
+        let name = self.shared.lock().canvas.as_ref().and_then(Canvas::undo_name);
+        // the step made along with it (a selection moved by a transform) comes back with it
+        let joined = {
+            let st = self.shared.lock();
+            st.canvas.as_ref().and_then(Canvas::redo_step).is_some_and(|made| st.joined_steps.contains(&made))
+        };
+        if joined {
+            self.edit(Canvas::redo);
+        }
+        name
     }
 
     pub fn clear_layer(&self) {

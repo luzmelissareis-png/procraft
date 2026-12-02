@@ -29,6 +29,7 @@ use crate::adjust::PerspectiveKind;
 use crate::adjust_menu::Adjustment;
 use crate::adjusting::{CLONE_PUCK_RADIUS, CLONE_PUCK_SLOP, DIRECTIONAL_INNER, DIRECTIONAL_REACH, POSITIONAL_GRAB};
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
+use procraft_engine::view::View;
 
 /// A tap: down and up within this, moving no further than [`TAP_SLOP`] points.
 const TAP_MS: f64 = 300.0;
@@ -76,6 +77,30 @@ const TOGETHER_MS: f64 = 100.0;
 /// over this long (milliseconds) before they part.
 const QUICK_PINCH_SPEED: f32 = -2.5;
 const QUICK_PINCH_WINDOW_MS: f64 = 40.0;
+/// The quick pinch in reverse: two fingers parting as they open faster than this (points a second,
+/// how fast the distance between them grows), as the next gesture from the canvas a quick pinch
+/// fitted, put the view back to the one the pinch began from. (A guess: no manual gives a speed.)
+const QUICK_SPREAD_SPEED: f32 = 1200.0;
+
+/// What a quick pinch fitted the canvas from: the view, and the canvas and window it was a view of
+/// (it goes back only to the same).
+#[derive(Clone, Copy, Debug)]
+struct FitReturn {
+    view: View,
+    canvas: (u32, u32),
+    window: (u32, u32),
+}
+
+/// Whether two views show a canvas of `canvas` pixels just the same: its zoom and turn, and where
+/// its middle is on the screen (to within half a pixel).
+fn same_view(a: &View, b: &View, canvas: (u32, u32)) -> bool {
+    let middle = procraft_engine::geom::Vec2::new(canvas.0 as f32 / 2.0, canvas.1 as f32 / 2.0);
+    let turn = (a.rotation() - b.rotation() + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    (a.zoom() / b.zoom() - 1.0).abs() < 1e-3
+        && turn.abs() < 1e-3
+        && a.to_screen().apply(middle).distance(b.to_screen().apply(middle)) < 0.5
+}
 /// Three fingers turning back and forth this often clear the layer, each leg this far (points).
 const SCRUB_TURNS: i32 = 3;
 const SCRUB_STEP: f32 = 24.0;
@@ -460,6 +485,11 @@ pub(crate) struct Touches {
     /// Others of the fingers moving in this event are still to be told of.
     more_to_come: bool,
     pinch: Vec<(f64, f32)>,
+    /// The view the fingers now down began their gesture from.
+    gesture_view: Option<View>,
+    /// What a quick pinch fitted the canvas from, kept until the next gesture or stroke: that
+    /// gesture, if it begins from the fitted canvas and ends in a quick spread, goes back to it.
+    fit_return: Option<FitReturn>,
     gesture_pair: Option<(u64, u64)>,
     last: (f32, f32, f32, f32),
     scrub_x: f32,
@@ -592,6 +622,8 @@ impl Default for Touches {
             view_moving: false,
             more_to_come: false,
             pinch: Vec::new(),
+            gesture_view: None,
+            fit_return: None,
             gesture_pair: None,
             last: (0.0, 0.0, 0.0, 0.0),
             scrub_x: 0.0,
@@ -2009,6 +2041,11 @@ impl CanvasSession {
         }
         if t.mode != Mode::Gesture {
             t.view_moving = false;
+            // the view they begin from; a quick spread goes back only from the canvas the quick
+            // pinch before it fitted (not once something else has moved the view, or changed the
+            // canvas or the window)
+            t.gesture_view = self.shared.lock().view;
+            t.fit_return = t.fit_return.filter(|back| self.fit_return_holds(back));
         }
         t.mode = Mode::Gesture;
         // a tap's time counts from when its last finger landed; those down already have gone as
@@ -2084,6 +2121,8 @@ impl CanvasSession {
                     if cancelled {
                         self.stroke_cancel();
                     } else {
+                        // a stroke kept is no reversing of a quick pinch
+                        self.touches().fit_return = None;
                         self.stroke_end(samples);
                     }
                     self.set_stroke_assist(false);
@@ -2118,12 +2157,20 @@ impl CanvasSession {
                 let pinched = parted && self.end_box_pinch(&mut t, cancelled, &mut out);
                 Self::follow_fingers(&mut t);
                 // two fingers parting as they close fast fit a canvas pinched smaller than it
-                // fits, settling into place (a tap's fingers aren't a pinch)
+                // fits, settling into place (a tap's fingers aren't a pinch); parting as they
+                // open fast, as the next gesture from the canvas so fitted, they put it back to
+                // the view it was fitted from (a gesture of any other kind spends that)
                 let tap = Self::fingers_tapped(&t, now);
                 if parted && !pinched && !cancelled && !tap && t.tap_pointers == 2 && t.gesture_pair.is_none() {
                     let flicked = Self::pinch_speed(&t, now) < QUICK_PINCH_SPEED;
                     if flicked && self.pinched_smaller_than_fit() {
                         out.push(TouchCommand::Fit);
+                        t.fit_return = self.fit_return_from(t.gesture_view);
+                    } else if let Some(back) = t.fit_return.take()
+                        && Self::fingers_opening(&t, now) > QUICK_SPREAD_SPEED * t.scale
+                        && self.settle_back(&back)
+                    {
+                        out.push(TouchCommand::ViewSettles);
                     }
                 }
                 // let go turned within 5° of a right angle, the canvas turns onto it (a fit
@@ -2167,6 +2214,11 @@ impl CanvasSession {
         match mode {
             Mode::Pen | Mode::Finger => {
                 self.end_stroke_tools(&mut t);
+                // a stroke kept (not one a second finger or the platform took back, as the first
+                // finger of a gesture begins one) is no reversing of a quick pinch
+                if !cancelled {
+                    t.fit_return = None;
+                }
                 drop(t);
                 if cancelled {
                     self.stroke_cancel();
@@ -2602,6 +2654,53 @@ impl CanvasSession {
     fn pinched_smaller_than_fit(&self) -> bool {
         let st = self.shared.lock();
         st.view.is_some_and(|v| v.zoom() < st.fitted_view().zoom())
+    }
+
+    /// How fast two fingers' distance changed (window pixels a second; negative as they close)
+    /// over the [`QUICK_PINCH_WINDOW_MS`] before `now`: [`Self::pinch_speed`] counted in the
+    /// distance they began at, not a part of it.
+    fn fingers_opening(t: &Touches, now: f64) -> f32 {
+        Self::pinch_speed(t, now) * t.last.2 / t.gesture_scale.max(1e-3)
+    }
+
+    /// What a quick pinch that began from `view` fitted the canvas from, for a quick spread to go
+    /// back to: nothing if it began from the fitted canvas, with nowhere to go back to.
+    fn fit_return_from(&self, view: Option<View>) -> Option<FitReturn> {
+        let st = self.shared.lock();
+        let canvas = (st.doc.width(), st.doc.height());
+        let view = view.filter(|v| !same_view(v, &st.fitted_view(), canvas))?;
+        Some(FitReturn { view, canvas, window: st.window_size })
+    }
+
+    /// The canvas and window are as they were when a quick pinch fitted the canvas in them, and
+    /// it is fitted (or settling into the fit) still: a quick spread goes back from here.
+    fn fit_return_holds(&self, back: &FitReturn) -> bool {
+        let st = self.shared.lock();
+        let canvas = (st.doc.width(), st.doc.height());
+        let heading = st.view_motion.map(|m| m.to).or(st.view);
+        canvas == back.canvas
+            && st.window_size == back.window
+            && heading.is_some_and(|v| same_view(&v, &st.fitted_view(), canvas))
+    }
+
+    /// Settles the view, from where the fingers left it, back to the one a quick pinch fitted the
+    /// canvas from, as the fit settles. False if it can't (the canvas or window has changed
+    /// since, or a model is shown).
+    fn settle_back(&self, back: &FitReturn) -> bool {
+        let mut st = self.shared.lock();
+        let canvas = (st.doc.width(), st.doc.height());
+        if st.scene_shown() || canvas != back.canvas || st.window_size != back.window {
+            return false;
+        }
+        let Some(from) = st.view else { return false };
+        st.view_motion = Some(crate::ViewMotion {
+            from,
+            to: back.view,
+            start: std::time::Instant::now(),
+            curve: crate::ViewCurve::Settle,
+        });
+        self.shared.frame(&mut st);
+        true
     }
 
     /// One step of two fingers at `ms`: the view follows them. True if there were two to follow.
@@ -3574,6 +3673,129 @@ mod tests {
         let out = pinch(&s, -6.9, 70.0, 0.0);
         assert!(zoom(&s) > fitted * 1.3, "{} {fitted}", zoom(&s));
         assert!(!out.contains(&TouchCommand::Fit), "{out:?}");
+    }
+
+    /// Two fingers `apart` apart about (400, 300), opened (a positive `speed`) or closed (a
+    /// negative one) at that part of where they began a second, for `ms` at 200 Hz, held still
+    /// for `still` and lifted: what the lifts gave.
+    fn fingers_apart(s: &CanvasSession, apart: f32, speed: f32, ms: f64, still: f64) -> Vec<TouchCommand> {
+        let start = apart / 2.0;
+        s.touch_down(1, PointerKind::Finger, at(400.0 - start, 300.0, 0.0));
+        s.touch_down(2, PointerKind::Finger, at(400.0 + start, 300.0, 0.0));
+        let (mut t, mut half) = (0.0, start);
+        while t + 5.0 <= ms {
+            t += 5.0;
+            half = start * (1.0 + speed * t as f32 / 1000.0);
+            s.touch_move(1, at(400.0 - half, 300.0, t));
+            s.touch_move(2, at(400.0 + half, 300.0, t));
+        }
+        let mut out = s.touch_up(2, at(400.0 + half, 300.0, t + still));
+        out.extend(s.touch_up(1, at(400.0 - half, 300.0, t + still + 8.0)));
+        out
+    }
+
+    /// A canvas shown three times as big as it fits, quick-pinched in: told to fit, and the app
+    /// has (at once). With the view it began from.
+    fn quick_pinched() -> (std::sync::Arc<CanvasSession>, View) {
+        let s = shown(3.0);
+        let before = s.shared.lock().view.unwrap();
+        let out = pinch(&s, -6.0, 120.0, 0.0);
+        assert!(out.contains(&TouchCommand::Fit), "{out:?}");
+        s.fit_view();
+        (s, before)
+    }
+
+    #[test]
+    fn a_quick_spread_straight_after_a_quick_pinch_goes_back_to_the_view_it_began_from() {
+        let (s, before) = quick_pinched();
+        assert!(s.touches().fit_return.is_some());
+        let fitted = zoom(&s);
+        assert!(fitted < before.zoom() * 0.5, "{fitted} from {}", before.zoom());
+        // fingers opening quickly as the next thing put the canvas back as it was, settling into
+        // place from where the fingers left it
+        let out = fingers_apart(&s, 200.0, 16.0, 100.0, 0.0);
+        assert!(out.contains(&TouchCommand::ViewSettles), "{out:?}");
+        let m = s.shared.lock().view_motion.unwrap();
+        assert_eq!(m.to, before);
+        assert!(matches!(m.curve, crate::ViewCurve::Settle));
+        assert!(m.from.zoom() > fitted * 1.5, "{} from {fitted}", m.from.zoom());
+        // there, it is the once: another quick spread opens the canvas as a spread does
+        assert!(s.touches().fit_return.is_none());
+        {
+            let mut st = s.shared.lock();
+            st.view = Some(before);
+            st.view_motion = None;
+        }
+        let out = fingers_apart(&s, 200.0, 16.0, 100.0, 0.0);
+        assert!(!out.contains(&TouchCommand::ViewSettles), "{out:?}");
+    }
+
+    #[test]
+    fn a_quick_spread_while_the_fit_is_still_settling_goes_back_too() {
+        let s = shown(3.0);
+        let before = s.shared.lock().view.unwrap();
+        let out = pinch(&s, -6.0, 120.0, 0.0);
+        assert!(out.contains(&TouchCommand::Fit), "{out:?}");
+        // as the app does: settling into the fit, and not there yet
+        s.settle_to_fit();
+        assert!(s.shared.lock().view_motion.is_some());
+        let out = fingers_apart(&s, 200.0, 16.0, 100.0, 0.0);
+        assert!(out.contains(&TouchCommand::ViewSettles), "{out:?}");
+        assert_eq!(s.shared.lock().view_motion.unwrap().to, before);
+    }
+
+    #[test]
+    fn a_spread_that_isn_t_quick_or_isn_t_the_next_thing_doesn_t_go_back() {
+        // an ordinary zoom in is no quick spread, and a brisk one still not (the same way out
+        // as a quick spread goes, in two and four times the time; the window is twice the points)
+        let (s, _) = quick_pinched();
+        let out = fingers_apart(&s, 200.0, 2.0, 400.0, 0.0);
+        assert!(!out.contains(&TouchCommand::ViewSettles), "{out:?}");
+        let (s, _) = quick_pinched();
+        let out = fingers_apart(&s, 200.0, 8.0, 100.0, 0.0);
+        assert!(!out.contains(&TouchCommand::ViewSettles), "{out:?}");
+        // and that was the next gesture: a quick one after it is only a spread
+        s.fit_view();
+        let out = fingers_apart(&s, 200.0, 16.0, 100.0, 0.0);
+        assert!(!out.contains(&TouchCommand::ViewSettles), "{out:?}");
+        // nothing was pinched before
+        let s = shown(1.0);
+        let out = fingers_apart(&s, 200.0, 16.0, 100.0, 0.0);
+        assert!(!out.contains(&TouchCommand::ViewSettles), "{out:?}");
+        // a quick pinch from the fitted canvas has nowhere to go back to
+        let s = shown(1.0);
+        let out = pinch(&s, -5.0, 120.0, 0.0);
+        assert!(out.contains(&TouchCommand::Fit), "{out:?}");
+        assert!(s.touches().fit_return.is_none());
+        s.fit_view();
+        let out = fingers_apart(&s, 200.0, 16.0, 100.0, 0.0);
+        assert!(!out.contains(&TouchCommand::ViewSettles), "{out:?}");
+    }
+
+    #[test]
+    fn a_quick_spread_goes_back_only_from_the_canvas_the_quick_pinch_fitted() {
+        // painted since
+        let (s, _) = quick_pinched();
+        s.touch_down(1, PointerKind::Finger, at(300.0, 300.0, 2000.0));
+        s.touch_move(1, at(340.0, 310.0, 2016.0));
+        s.touch_up(1, at(340.0, 310.0, 2032.0));
+        assert!(s.touches().fit_return.is_none());
+        let out = fingers_apart(&s, 200.0, 16.0, 100.0, 0.0);
+        assert!(!out.contains(&TouchCommand::ViewSettles), "{out:?}");
+        // the view moved some other way since
+        let (s, _) = quick_pinched();
+        turned(&s, 30.0);
+        let out = fingers_apart(&s, 200.0, 16.0, 100.0, 0.0);
+        assert!(!out.contains(&TouchCommand::ViewSettles), "{out:?}");
+        // the window changed since, and the canvas is fitted in that
+        let (s, _) = quick_pinched();
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (1000, 500);
+            st.view = Some(st.fitted_view());
+        }
+        let out = fingers_apart(&s, 200.0, 16.0, 100.0, 0.0);
+        assert!(!out.contains(&TouchCommand::ViewSettles), "{out:?}");
     }
 
     #[test]

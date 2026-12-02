@@ -89,10 +89,41 @@ impl Archive {
 }
 
 impl<'a> Object<'a> {
+    /// The names of the object's own fields.
+    pub fn keys(&self) -> Vec<&'a str> {
+        match self.fields {
+            Value::Dict(entries) => entries.iter().map(|(k, _)| k.as_str()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The class the object was archived as.
     pub fn class(&self) -> Option<&'a str> {
         let uid = self.fields.get("$class")?.as_uid()?;
         self.archive.object(uid)?.fields.get("$classname")?.as_str()
+    }
+
+    /// The class the object was archived as, and those it comes from (`$classes`: itself first).
+    pub fn class_chain(&self) -> Vec<String> {
+        let chain = self
+            .fields
+            .get("$class")
+            .and_then(Value::as_uid)
+            .and_then(|uid| self.archive.object(uid))
+            .and_then(|class| class.fields.get("$classes")?.as_array())
+            .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if chain.is_empty() { self.class().map(|c| vec![c.to_owned()]).unwrap_or_default() } else { chain }
+    }
+
+    /// Whether `key` is there and refers to nothing (the archive's `$null`).
+    pub fn is_null(&self, key: &str) -> bool {
+        match self.fields.get(key) {
+            Some(Value::Uid(u)) => {
+                matches!(self.archive.objects.get(usize::try_from(*u).unwrap_or(usize::MAX)), Some(Value::String(s)) if s == "$null")
+            }
+            _ => false,
+        }
     }
 
     /// The raw value of `key`, a reference followed once.

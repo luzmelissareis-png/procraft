@@ -1,5 +1,5 @@
-// Layer compositing, blend modes and stroke commits. Every texture here is the canvas's size, so
-// pixels are read with textureLoad at the fragment's own position: no filtering, no coordinates.
+// Layer compositing, blend modes and stroke commits. Textures use canvas coordinates, except
+// the second stroke's window, whose origin is subtracted before its unfiltered read.
 // Colours are premultiplied; blend modes work on straight colour (separable and non-separable
 // modes as usually defined for compositing).
 
@@ -52,6 +52,10 @@ struct LayerUniform {
     // where this one's top left is in those (x: the scale, yz: the point): grain fixed to the
     // canvas is read where it is on that canvas
     scaled: vec4<f32>,
+    second_origin: vec2<i32>,
+    // where the target's top left is on the canvas: fs_commit_locked draws a band of the canvas
+    // into a texture of the band's size
+    target_origin: vec2<i32>,
 }
 
 // in stroke_blend: the stroke mixed in by its coverage in squared colour (nearer to light)
@@ -148,7 +152,11 @@ fn stroke_pixel(p: vec2<i32>) -> StrokePixel {
     // a dual brush's second: its coverage (cut at its threshold) combined with the first's by
     // the dual mode, or by Normal showing where the first doesn't
     if (lu.dual != 0u) {
-        let t = textureLoad(second_tex, p, 0);
+        let q = p - lu.second_origin;
+        var t = vec4<f32>(0.0);
+        if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(textureDimensions(second_tex)))) {
+            t = textureLoad(second_tex, q, 0);
+        }
         var b = t.a;
         if (lu.dual_threshold >= 0.0) {
             b = select(0.0, 1.0, b > lu.dual_threshold);
@@ -286,11 +294,12 @@ fn fs_commit(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return stroke_at(vec2<i32>(pos.xy));
 }
 
-// the finished stroke on an alpha-locked layer, or blended by a mode (written to a scratch
-// texture, copied back)
+// the finished stroke on an alpha-locked layer, or blended by a mode or with burnt edges (written
+// to a texture of a band of the canvas, copied back): the target's pixel at `pos` is the canvas's
+// at `target_origin` more, whatever of the canvas the target holds
 @fragment
 fn fs_commit_locked(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(pos.xy);
+    let p = vec2<i32>(pos.xy) + lu.target_origin;
     return with_stroke(textureLoad(layer_tex, p, 0), p);
 }
 

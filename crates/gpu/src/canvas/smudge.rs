@@ -23,6 +23,14 @@ const TILE: u32 = 256;
 /// its own (only a piece that reaches further than this by itself takes one bigger).
 const TOGETHER_MOST: u64 = 4 << 20;
 
+/// The most bytes a smudge or wet stroke's window is made to take, whatever a device's bindings
+/// could hold: a phone's GPU may allow a buffer of gigabytes, and a stroke's work went through the
+/// canvas in windows as big as that (the end of a long stroke in one, hundreds of MiB of buffers)
+/// where it now goes in bands of windows no bigger than this. A window holds some three to five
+/// times what its work buffer does (the layer as the stroke has left it, the stroke as laid, the
+/// amounts, and the layer as it was), and the bands give what one window would (see the tests).
+const WINDOW_MOST: u64 = 32 << 20;
+
 /// All of a dispatch's cells or texels (see `part` in the shader).
 pub(super) const WHOLE: u32 = 0xffff_0000;
 
@@ -205,6 +213,7 @@ fn tile_rect((x, y): (u32, u32)) -> IRect {
 
 /// A buffer for a window.
 fn window_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    super::note_allocation("buffer", label, size);
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
@@ -226,6 +235,13 @@ impl Canvas {
     pub(super) fn smudge_room_for(device: &wgpu::Device) -> u64 {
         let limits = device.limits();
         limits.max_storage_buffer_binding_size.min(limits.max_buffer_size)
+    }
+
+    /// The most a smudge stroke's work is laid in a window of: [`WINDOW_MOST`], or what a buffer
+    /// may be and a binding may hold if that is less. A piece that can't be cut smaller is still
+    /// laid in a window as big as the device allows (see [`Canvas::smudge_room_for`]).
+    pub(super) fn smudge_most_for(device: &wgpu::Device) -> u64 {
+        Self::smudge_room_for(device).min(WINDOW_MOST)
     }
 
     /// Whether a window over `reach` fits a binding, as it would for the open smudge stroke (its

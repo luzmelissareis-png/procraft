@@ -275,6 +275,7 @@ fun AppRoot(vm: CanvasViewModel) {
                 ModelPicture(vm)
                 BlockedDialog(vm)
                 ModelWarningsAlert(vm)
+                BrushImportAlert(vm)
                 SharedLayerAlert(vm)
                 PluginOfferAlert(vm)
                 // a fill a plugin is finishing: nothing is touched until it is done
@@ -461,6 +462,21 @@ internal fun ModelWarningsAlert(vm: CanvasViewModel) {
         action = "OK",
         onCancel = { vm.modelWarnings = emptyList() },
         onAction = { vm.modelWarnings = emptyList() },
+        destructive = false,
+        alone = true,
+    )
+}
+
+/** What a brush import came to, said once: brushes left out, or drawn with a stand-in for a picture their file doesn't hold. */
+@Composable
+internal fun BrushImportAlert(vm: CanvasViewModel) {
+    Alert(
+        vm.importTold,
+        title = { "Brush import" },
+        message = { it },
+        action = "OK",
+        onCancel = { vm.importTold = null },
+        onAction = { vm.importTold = null },
         destructive = false,
         alone = true,
     )

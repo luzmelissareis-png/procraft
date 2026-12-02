@@ -5,7 +5,9 @@
 //! file's own numbers. A set file is a zip of brushes, each in a folder of its own, with
 //! `brushset.plist` giving the set's name and the folders in order.
 
-use crate::brush::{BRUSH_BEHIND, Brush, GRAIN_HEIGHT, GRAIN_LINEAR_HEIGHT, Notches, PressureCurve, SIZE_CURVE};
+use crate::brush::{
+    BRUSH_BEHIND, Brush, Carried, GRAIN_HEIGHT, GRAIN_LINEAR_HEIGHT, Notches, PressureCurve, SIZE_CURVE,
+};
 use crate::document::BlendMode;
 use crate::geom::Vec2;
 use crate::keyed::{Archive, Builder, Object};
@@ -53,6 +55,117 @@ pub struct BrushFile {
     /// The brush engine outside the app that draws it, and its data for it (see
     /// [`crate::brush::OutsideBrush`]), in the folder `Engine`: other apps pass it over.
     pub engine: Option<(String, Vec<u8>)>,
+    /// What the file held that couldn't be taken (an image past the limits or damaged, a dual
+    /// brush that wouldn't read): the brush goes without it, and says so.
+    pub problems: Vec<Problem>,
+    /// The names of the settings the file holds that nothing here reads and that couldn't be kept
+    /// either (not a plain value, or past [`Carried`]'s limits): an app that made the file knows
+    /// more than this one draws, and these go no further than the report.
+    pub unread: Vec<String>,
+    /// The settings the file holds that no control here is for, as the file had them: drawn with
+    /// nothing, and written out again with the brush.
+    pub carried: Vec<(String, Carried)>,
+}
+
+/// Why a brush's files couldn't be read as a brush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// A set's list names the folder, but the file holds no `Brush.archive` there.
+    Missing,
+    /// The name isn't one a folder of a file may have (empty, a way up out of it, a path from the
+    /// root, or a very long one).
+    Name,
+    /// The file claims more than a brush's settings (or an image) take: not read.
+    TooLarge,
+    /// It can't be unpacked: damaged, or packed some way that isn't read.
+    Damaged,
+    /// It unpacks, but isn't the keyed archive of a brush.
+    NotABrush,
+    /// Reading it stopped without a result (a fault in the reader, not in the file).
+    Stopped,
+}
+
+impl Failure {
+    /// What went wrong, in words.
+    pub fn text(self) -> &'static str {
+        match self {
+            Failure::Missing => "the file has no Brush.archive for it",
+            Failure::Name => "its folder's name isn't one a file may hold",
+            Failure::TooLarge => "it is larger than a brush's files are read at",
+            Failure::Damaged => "it is damaged or can't be unpacked",
+            Failure::NotABrush => "it isn't a brush's archive",
+            Failure::Stopped => "reading it stopped unexpectedly",
+        }
+    }
+}
+
+/// The kinds of image a brush file keeps beside its settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Shape,
+    Grain,
+    Metallic,
+    Roughness,
+}
+
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Shape => "shape",
+            Role::Grain => "grain",
+            Role::Metallic => "metallic",
+            Role::Roughness => "roughness",
+        }
+    }
+}
+
+/// Something in a brush's files that was left out of the brush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// An image the file holds but that couldn't be taken (past the limits, or damaged).
+    Image(Role, Failure),
+    /// The dual brush's own files (`Sub01`) wouldn't read: the brush goes without a second.
+    Second(Failure),
+}
+
+/// The most an archive of settings is read at (they take a few tens of kilobytes).
+const MOST_ARCHIVE: usize = 16 << 20;
+
+/// The most an image (or a preview, or a picture) of a brush is read at, packed: past it, a file is
+/// as good as damaged (a brush's images are a few megabytes at the most).
+const MOST_IMAGE: usize = 48 << 20;
+
+/// The most a set's list is read at.
+const MOST_LIST: usize = 4 << 20;
+
+/// The most an outside brush engine's data is read at.
+const MOST_ENGINE_DATA: usize = 64 << 20;
+
+/// The longest name a folder of a set may have.
+const MOST_FOLDER_NAME: usize = 255;
+
+/// What a file's entry gave when asked for within a limit.
+enum Fetched {
+    Absent,
+    Got(Vec<u8>),
+    Refused(Failure),
+}
+
+/// Entry `name` of `zip` if it is there and no larger than `most`.
+fn fetch(zip: &ZipReader<'_>, name: &str, most: usize) -> Fetched {
+    match zip.size(name) {
+        None => Fetched::Absent,
+        Some(size) if size > most => Fetched::Refused(Failure::TooLarge),
+        Some(_) => zip.read(name).map_or(Fetched::Refused(Failure::Damaged), Fetched::Got),
+    }
+}
+
+/// Entry `name` of `zip` within `most` bytes, none if it is absent or refused.
+fn get(zip: &ZipReader<'_>, name: &str, most: usize) -> Option<Vec<u8>> {
+    match fetch(zip, name, most) {
+        Fetched::Got(bytes) => Some(bytes),
+        _ => None,
+    }
 }
 
 /// A shape or grain image as a brush file names it.
@@ -144,6 +257,106 @@ fn to_control(kept: Kept, v: f64) -> f32 {
         Kept::LastTwoSwapped => swap_last_two(v),
     };
     c as f32
+}
+
+/// A setting of a brush file that is past what the control for it holds: the control holds the
+/// range's end, so the brush draws with that.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held {
+    /// The file's key for the setting.
+    pub key: &'static str,
+    /// The number the file holds, and the number it is held at (the range's end), both as the file
+    /// has them.
+    pub file: f64,
+    pub held: f64,
+}
+
+/// The least and the most the control holds (what a value is kept to), found by giving it numbers
+/// far past either end; none for one that takes any number (an angle, which turns round) or has
+/// just the one value.
+pub fn control_range(control: &str) -> Option<(f32, f32)> {
+    let ask = |v: f32| {
+        let mut brush = Brush::round_pen();
+        brush.set_setting(control, v);
+        brush.setting(control)
+    };
+    let (least, most) = (ask(-1.0e9), ask(1.0e9));
+    (least.is_finite() && most.is_finite() && most - least > 1.0e-6).then_some((least, most))
+}
+
+/// Whether the file's number `value` for the control `control` is past what the control holds (a
+/// setting that is a size of something: the choices, and the switches, have no such end), and if
+/// so, what it is held at. Told of, so that a brush that draws less than its file asks for says so.
+pub fn held_at_the_end(control: &str, value: f32) -> Option<Held> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static RANGES: OnceLock<HashMap<&'static str, Option<(f32, f32)>>> = OnceLock::new();
+    let ranges = RANGES.get_or_init(|| {
+        PLAIN
+            .iter()
+            .filter(|(_, _, kept)| !matches!(kept, Kept::Whole | Kept::Switch | Kept::LastTwoSwapped))
+            .map(|&(control, _, _)| (control, control_range(control)))
+            .collect()
+    });
+    let &(_, key, kept) = PLAIN.iter().find(|(c, _, _)| *c == control)?;
+    let (least, most) = (*ranges.get(control)?)?;
+    let slack = 1.0e-4 * most.abs().max(least.abs()).max(1.0);
+    let end = if value > most + slack {
+        most
+    } else if value < least - slack {
+        least
+    } else {
+        return None;
+    };
+    let number = |v: Value| match v {
+        Value::Real(r) => r,
+        Value::Int(i) => i as f64,
+        _ => f64::from(end),
+    };
+    Some(Held { key, file: number(to_file(kept, value)), held: number(to_file(kept, end)) })
+}
+
+impl Kept {
+    /// How the file holds a control's value, in words.
+    fn describe(self) -> String {
+        match self {
+            Kept::Same => "as it is".to_owned(),
+            Kept::Whole => "as a whole number".to_owned(),
+            Kept::Curve(k) => format!("{k} \u{d7} control^2.2"),
+            Kept::Times(k) => format!("control \u{d7} {k}"),
+            Kept::Squared16 => "16 \u{d7} control\u{b2}".to_owned(),
+            Kept::Complement => "1 \u{2212} control".to_owned(),
+            Kept::Switch => "on or off".to_owned(),
+            Kept::LastTwoSwapped => "a choice of three, the last two the other way round".to_owned(),
+        }
+    }
+}
+
+/// One of the settings that files keep one to one with a control here (see the compatibility
+/// document, which lists each).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlainSetting {
+    /// The control's name here.
+    pub control: &'static str,
+    /// The file's key for it.
+    pub key: &'static str,
+    /// How the file holds the control's value, in words.
+    pub kept: String,
+    /// Whether the control is a choice or a switch (it has no end to go past).
+    pub choice: bool,
+}
+
+/// Every setting the files keep one to one with a control, in the order they are read.
+pub fn plain_settings() -> Vec<PlainSetting> {
+    PLAIN
+        .iter()
+        .map(|&(control, key, kept)| PlainSetting {
+            control,
+            key,
+            kept: kept.describe(),
+            choice: matches!(kept, Kept::Whole | Kept::Switch | Kept::LastTwoSwapped),
+        })
+        .collect()
 }
 
 /// The controls kept one to one: the studio's key, the file's, and how.
@@ -398,24 +611,44 @@ fn stamp_count(stored: f64) -> f32 {
     ((stored * 15.0).floor() + 1.0).clamp(1.0, 16.0) as f32
 }
 
-/// A brush file's root object's values, read through.
-struct Fields<'a>(Object<'a>);
+/// A brush file's root object's values, read through; the keys asked for are kept, so that what
+/// the file holds beyond them can be told of.
+struct Fields<'a> {
+    root: Object<'a>,
+    asked: std::cell::RefCell<std::collections::HashSet<String>>,
+}
 
 impl Fields<'_> {
+    fn ask(&self, key: &str) {
+        if let Ok(mut asked) = self.asked.try_borrow_mut()
+            && !asked.contains(key)
+        {
+            asked.insert(key.to_owned());
+        }
+    }
     fn num(&self, key: &str) -> Option<f64> {
-        self.0.real(key).or_else(|| self.0.bool(key).map(|b| if b { 1.0 } else { 0.0 }))
+        self.ask(key);
+        self.root.real(key).or_else(|| self.root.bool(key).map(|b| if b { 1.0 } else { 0.0 }))
+    }
+    /// The first of `keys` the file has (all of them counted as asked for: the later ones are for
+    /// files from before the earlier).
+    fn first(&self, keys: &[&str]) -> Option<f64> {
+        keys.iter().for_each(|k| self.ask(k));
+        keys.iter().find_map(|k| self.num(k))
     }
     fn flag(&self, key: &str) -> bool {
         self.num(key).is_some_and(|v| v >= 0.5)
     }
     /// A string, none for the archive's null.
     fn text(&self, key: &str) -> Option<String> {
-        self.0.string(key).filter(|s| s != "$null" && !s.is_empty())
+        self.ask(key);
+        self.root.string(key).filter(|s| s != "$null" && !s.is_empty())
     }
     /// A curve's points ("{x, y}" strings).
     fn curve(&self, key: &str) -> Option<Vec<Vec2>> {
+        self.ask(key);
         let points: Vec<Vec2> = self
-            .0
+            .root
             .object(key)?
             .values("points")
             .iter()
@@ -428,21 +661,102 @@ impl Fields<'_> {
         (points.len() >= 2).then_some(points)
     }
     fn reals(&self, key: &str) -> Vec<f32> {
-        self.0.values(key).iter().filter_map(|v| v.as_real()).map(|v| v as f32).collect()
+        self.ask(key);
+        self.root.values(key).iter().filter_map(|v| v.as_real()).map(|v| v as f32).collect()
+    }
+    /// The fields of the file this reader never asked for (not the archive's own `$class`), by name.
+    fn unread(&self) -> Vec<String> {
+        let asked = self.asked.try_borrow().map(|a| a.clone()).unwrap_or_default();
+        let mut keys: Vec<String> = self
+            .root
+            .keys()
+            .into_iter()
+            .filter(|k| !k.starts_with('$') && !asked.contains(*k))
+            .map(str::to_owned)
+            .collect();
+        keys.sort_unstable();
+        keys
     }
 }
 
 /// Reads a brush file; none if it isn't one.
 pub fn read(bytes: &[u8]) -> Option<BrushFile> {
-    read_in(&ZipReader::new(bytes)?, "")
+    read_in(&ZipReader::new(bytes)?, "").ok()
 }
 
-/// Reads a set file: the set's name and its brushes in order; none if it isn't one.
+/// Reads a set file: the set's name and its brushes in order, those that read (see [`SetFile`] to
+/// know of those that don't); none if it isn't one, or none of its brushes read.
 pub fn read_set(bytes: &[u8]) -> Option<(String, Vec<BrushFile>)> {
-    let zip = ZipReader::new(bytes)?;
-    let (name, folders) = set_list(&zip.read("brushset.plist")?)?;
-    let brushes: Vec<BrushFile> = folders.iter().filter_map(|f| read_in(&zip, &format!("{f}/"))).collect();
-    (!brushes.is_empty()).then_some((name, brushes))
+    let set = SetFile::open(bytes)?;
+    let brushes: Vec<BrushFile> = set.folders.iter().filter_map(|f| set.read(f).ok()).collect();
+    (!brushes.is_empty()).then_some((set.name, brushes))
+}
+
+/// A set file opened: its list read, its brushes not yet, so that each can be read, made and let
+/// go of in turn (a set may hold hundreds, each with images of its own).
+pub struct SetFile<'a> {
+    zip: ZipReader<'a>,
+    pub name: String,
+    /// The folders the set's list names, in its order, each once: the brushes it holds. (A folder
+    /// of the file that the list doesn't name is no brush of the set: the copies a brush keeps to
+    /// reset to, and its dual brush, sit inside its own folder.)
+    pub folders: Vec<String>,
+    /// Folders the list names more than once (each is read once, at its first place).
+    pub repeated: Vec<String>,
+    /// Folders of the file that hold a brush its list doesn't name (not brought in).
+    pub unlisted: Vec<String>,
+    /// Entries of the file whose name an earlier one has, holding something else than it (the first
+    /// is the one read). Repeated names with the same contents, as Procreate writes its empty
+    /// `.empty` markers, are not counted.
+    pub repeated_entries: usize,
+}
+
+impl<'a> SetFile<'a> {
+    /// The set in `bytes`; none if it isn't one (no list, or not one that reads).
+    pub fn open(bytes: &'a [u8]) -> Option<SetFile<'a>> {
+        let zip = ZipReader::new(bytes)?;
+        let Fetched::Got(list) = fetch(&zip, "brushset.plist", MOST_LIST) else { return None };
+        let (name, listed) = set_list(&list)?;
+        let mut folders: Vec<String> = Vec::with_capacity(listed.len());
+        let mut repeated = Vec::new();
+        for folder in listed {
+            if folders.contains(&folder) {
+                if !repeated.contains(&folder) {
+                    repeated.push(folder);
+                }
+            } else {
+                folders.push(folder);
+            }
+        }
+        // brushes in the file's top folders that the list leaves out
+        let unlisted: Vec<String> = zip
+            .names()
+            .filter_map(|n| n.strip_suffix("/Brush.archive"))
+            .filter(|f| !f.contains('/') && !folders.iter().any(|l| l == f))
+            .map(str::to_owned)
+            .collect();
+        let repeated_entries = zip.repeated_entries();
+        Some(SetFile { zip, name, folders, repeated, unlisted, repeated_entries })
+    }
+
+    /// The brush in `folder` (one of [`SetFile::folders`]).
+    pub fn read(&self, folder: &str) -> Result<BrushFile, Failure> {
+        if !safe_folder(folder) {
+            return Err(Failure::Name);
+        }
+        read_in(&self.zip, &format!("{folder}/"))
+    }
+}
+
+/// Whether `folder` is a name a folder of a file may have: not empty, not long, no way up out of
+/// the file, no path from the root, no control characters.
+fn safe_folder(folder: &str) -> bool {
+    !folder.trim().is_empty()
+        && folder.len() <= MOST_FOLDER_NAME
+        && !folder.starts_with('/')
+        && !folder.contains('\\')
+        && !folder.chars().any(char::is_control)
+        && folder.split('/').all(|part| part != ".." && part != ".")
 }
 
 /// The set's name and its brushes' folders from `brushset.plist` (XML or binary).
@@ -525,10 +839,21 @@ pub fn pressure_curve_of(key: &str) -> Option<PressureCurve> {
 }
 
 /// Reads the brush whose files are under `prefix` in `zip`.
-fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
-    let archive = Archive::read(&zip.read(&format!("{prefix}Brush.archive"))?)?;
-    let root = archive.root()?;
-    let f = Fields(root);
+fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Result<BrushFile, Failure> {
+    let bytes = match fetch(zip, &format!("{prefix}Brush.archive"), MOST_ARCHIVE) {
+        Fetched::Absent => return Err(Failure::Missing),
+        Fetched::Refused(why) => return Err(why),
+        Fetched::Got(bytes) => bytes,
+    };
+    let archive = Archive::read(&bytes).ok_or(Failure::NotABrush)?;
+    let root = archive.root().ok_or(Failure::NotABrush)?;
+    let f = Fields { root, asked: Default::default() };
+    // (about the file, not about how the brush draws: its version is told by what it holds, as an
+    // older file's missing keys say what such a brush had)
+    for key in ["version", "creationDate", "color", "importedFromABR", "previewRenderDisabled"] {
+        f.ask(key);
+    }
+    let mut problems: Vec<Problem> = Vec::new();
     let mut settings: Vec<(String, f32)> = Vec::new();
     // (a control set again takes the later value, where it was first set)
     let mut set = |key: &str, v: f32| {
@@ -590,9 +915,11 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
         let count = stamp_count(v);
         set("count", (count - 1.0) / (crate::studio::MAX_COUNT as f32 - 1.0));
     }
-    let style = if f.flag("shapeRoll") {
+    // (both are asked for, whichever the first says, or the second would be told of as unread)
+    let (rolls, leans) = (f.flag("shapeRoll"), f.flag("shapeAzimuth"));
+    let style = if rolls {
         2.0
-    } else if f.flag("shapeAzimuth") {
+    } else if leans {
         1.0
     } else {
         0.0
@@ -607,7 +934,8 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
     // a file from before the rendering modes numbers how it glazes (or only says whether it
     // does): the mode it drew in, its wet mix kept only by the fourth kind and by a brush that
     // doesn't glaze
-    match f.num("dynamicsRenderType").or_else(|| f.num("dynamicsGlazeType")).map(|t| t.round() as i64) {
+    f.ask("dynamicsGlaze");
+    match f.first(&["dynamicsRenderType", "dynamicsGlazeType"]).map(|t| t.round() as i64) {
         Some(kind @ 0..=3) => {
             switches = match kind {
                 1 => (false, false, false),
@@ -643,12 +971,14 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
         ("grain_filtering", "textureFilter", "textureFilterMode"),
     ] {
         if f.num(on).is_some() {
-            // none, classic, improved
+            // none, classic, improved (the kind is asked for with the switch: with the filter off it
+            // matters to nothing, and isn't a setting this reader leaves unread)
+            let (filtered, classic) = (f.flag(on), f.flag(mode));
             set(
                 control,
-                if !f.flag(on) {
+                if !filtered {
                     0.0
-                } else if f.flag(mode) {
+                } else if classic {
                     1.0
                 } else {
                     2.0
@@ -658,7 +988,7 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
     }
     // blend modes by the layers' numbering, the newest key first; a brush's also behind
     let blend = |keys: &[&str]| {
-        keys.iter().find_map(|k| f.num(k)).map(|n| match n.round() as i64 {
+        f.first(keys).map(|n| match n.round() as i64 {
             BEHIND_NUMBER => BRUSH_BEHIND,
             n => crate::native::blend_from(n).id(),
         })
@@ -668,7 +998,7 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
     }
     // a grain also blends by its own two modes, numbered past the layers' (a file from before
     // Darken was renumbered has it as 19)
-    if let Some(n) = ["grainBlendModeExtended", "grainBlendMode"].iter().find_map(|k| f.num(k)) {
+    if let Some(n) = f.first(&["grainBlendModeExtended", "grainBlendMode"]) {
         let n = match n.round() as i64 {
             OLD_DARKEN => DARKEN,
             n => n,
@@ -682,7 +1012,7 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
     // the editors' turns of their images, as an orientation (1 none, 2 a half turn, 3 and 4 a
     // quarter turn one way and the other; the grain's two quarter turns the other way round from
     // the shape's): the grain's kept (half turns, -1..1), the shape's added to its angle
-    let orientation = |keys: &[&str]| keys.iter().find_map(|k| f.num(k)).map_or(1, |n| n.round() as i64);
+    let orientation = |keys: &[&str]| f.first(keys).map_or(1, |n| n.round() as i64);
     // the grain's own key first; a file with only the older one and a grain fixed to the canvas
     // had that grain drawn a quarter turn round and not inverted, as it is read again here
     let older_grain = f.num("grainOrientation").is_none()
@@ -715,7 +1045,7 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
     };
     // how a dual brush's two strokes combine: as the layers' modes number, or by the grain's own
     // (Add, which a second no longer combines by, as Normal; an older Darken renumbered)
-    if let Some(n) = ["dualBlendModeExtended", "dualBlendMode"].iter().find_map(|k| f.num(k)) {
+    if let Some(n) = f.first(&["dualBlendModeExtended", "dualBlendMode"]) {
         let n = match n.round() as i64 {
             OLD_ADD => 0,
             OLD_DARKEN => DARKEN,
@@ -725,20 +1055,37 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
         set("dual_blend", own.unwrap_or_else(|| crate::native::blend_from(n).id()) as f32);
     }
     // an image of the brush's own is in the file by a name of its own (its path then null), or
-    // by the name its path gives; else the path names a stock image
-    let texture = |path: &str, own: &str, inverted: bool| match f.text(path) {
-        None => match zip.read(&format!("{prefix}{own}")) {
-            Some(bytes) => Texture::Image { bytes, inverted },
-            None => Texture::None,
+    // by the name its path gives; else the path names a stock image. One that is there but can't be
+    // taken (past the limits, damaged) is told of, not passed over.
+    let mut texture = |role: Role, path: &str, own: &str, inverted: bool| match f.text(path) {
+        None => match fetch(zip, &format!("{prefix}{own}"), MOST_IMAGE) {
+            Fetched::Got(bytes) => Texture::Image { bytes, inverted },
+            Fetched::Absent => Texture::None,
+            Fetched::Refused(why) => {
+                problems.push(Problem::Image(role, why));
+                Texture::None
+            }
         },
         Some(name) => {
             let file = name.rsplit('/').next().unwrap_or(&name);
-            match zip.read(&format!("{prefix}{name}")).or_else(|| zip.read(&format!("{prefix}{file}"))) {
-                Some(bytes) => Texture::Image { bytes, inverted },
-                None => Texture::Stock { name, inverted },
+            let found = [format!("{prefix}{name}"), format!("{prefix}{file}")]
+                .iter()
+                .map(|n| fetch(zip, n, MOST_IMAGE))
+                .find(|got| !matches!(got, Fetched::Absent));
+            match found {
+                Some(Fetched::Got(bytes)) => Texture::Image { bytes, inverted },
+                Some(Fetched::Refused(why)) => {
+                    problems.push(Problem::Image(role, why));
+                    Texture::Stock { name, inverted }
+                }
+                _ => Texture::Stock { name, inverted },
             }
         }
     };
+    let shape = texture(Role::Shape, "bundledShapePath", "Shape.png", f.flag("shapeInverted"));
+    let grain = texture(Role::Grain, "bundledGrainPath", "Grain.png", f.flag("textureInverted") && !older_grain);
+    let metallic = texture(Role::Metallic, "bundledMetallicPath", "Metallic.png", f.flag("metallicGrainInverted"));
+    let roughness = texture(Role::Roughness, "bundledRoughnessPath", "Roughness.png", f.flag("roughnessGrainInverted"));
     // sizes are kept as the size the slider sets (its place to the power of its curve)
     let place = |v: Vec<f32>| v.into_iter().map(|s| s.max(0.0).powf(1.0 / SIZE_CURVE)).collect::<Vec<f32>>();
     let notches = Notches {
@@ -754,7 +1101,20 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
     {
         pressure_curves.push((PressureCurve::LinearJitter, c.clone()));
     }
-    Some(BrushFile {
+    // a dual brush's own files, if the folder has any: one that is there and won't read is told of
+    let secondary = if prefix.ends_with(SECONDARY) {
+        None
+    } else {
+        match read_in(zip, &format!("{prefix}{SECONDARY}")) {
+            Ok(second) => Some(Box::new(second)),
+            Err(Failure::Missing) => None,
+            Err(why) => {
+                problems.push(Problem::Second(why));
+                None
+            }
+        }
+    };
+    let mut file = BrushFile {
         name: f.text("name").unwrap_or_else(|| "Imported Brush".to_owned()),
         author: f.text("authorName").unwrap_or_default(),
         settings,
@@ -766,30 +1126,93 @@ fn read_in(zip: &ZipReader<'_>, prefix: &str) -> Option<BrushFile> {
         size_curve: f.curve("dynamicsPressureSizeCurve").filter(|c| !is_straight(c)),
         opacity_curve: f.curve("dynamicsPressureOpacityCurve").filter(|c| !is_straight(c)),
         pressure_curves,
-        shape: texture("bundledShapePath", "Shape.png", f.flag("shapeInverted")),
-        grain: texture("bundledGrainPath", "Grain.png", f.flag("textureInverted") && !older_grain),
-        metallic: texture("bundledMetallicPath", "Metallic.png", f.flag("metallicGrainInverted")),
-        roughness: texture("bundledRoughnessPath", "Roughness.png", f.flag("roughnessGrainInverted")),
+        shape,
+        grain,
+        metallic,
+        roughness,
         sliders: SLIDERS.map(|(size, opacity)| {
             let (size, opacity) = (f.num(size)?, f.num(opacity)?);
             (size.is_finite() && opacity.is_finite())
                 .then(|| [(size.clamp(0.0, 1.0) as f32).powf(1.0 / SIZE_CURVE), opacity.clamp(0.0, 1.0) as f32])
         }),
         notches,
-        thumbnail: zip.read(&format!("{prefix}QuickLook/Thumbnail.png")),
-        author_picture: zip.read(&format!("{prefix}{AUTHOR_PICTURE}")),
-        signature: zip.read(&format!("{prefix}{SIGNATURE}")),
-        secondary: if prefix.ends_with(SECONDARY) {
-            None
-        } else {
-            read_in(zip, &format!("{prefix}{SECONDARY}")).map(Box::new)
-        },
-        engine: zip
-            .read(&format!("{prefix}{ENGINE_KEY}"))
+        thumbnail: get(zip, &format!("{prefix}QuickLook/Thumbnail.png"), MOST_IMAGE),
+        author_picture: get(zip, &format!("{prefix}{AUTHOR_PICTURE}"), MOST_IMAGE),
+        signature: get(zip, &format!("{prefix}{SIGNATURE}"), MOST_IMAGE),
+        secondary,
+        engine: get(zip, &format!("{prefix}{ENGINE_KEY}"), MOST_ENGINE_KEY)
             .and_then(|key| String::from_utf8(key).ok())
             .filter(|key| !key.is_empty() && key.len() <= MOST_ENGINE_KEY)
-            .zip(zip.read(&format!("{prefix}{ENGINE_DATA}"))),
-    })
+            .zip(get(zip, &format!("{prefix}{ENGINE_DATA}"), MOST_ENGINE_DATA)),
+        problems,
+        carried: Vec::new(),
+        unread: Vec::new(),
+    };
+    // last, once everything else has been asked for: what is left is what nothing here reads
+    (file.carried, file.unread) = carry(&f);
+    // a blend number that no mode here has is read as Normal: the setting is lost, and said to be
+    for (keys, behind) in [
+        (&["extendedBlend2", "extendedBlend", "blendMode"][..], true),
+        (&["burntEdgesBlendModeExtended", "burntEdgesBlendMode"][..], true),
+        (&["grainBlendModeExtended", "grainBlendMode"][..], false),
+        (&["dualBlendModeExtended", "dualBlendMode"][..], false),
+    ] {
+        let Some((key, n)) = keys.iter().find_map(|k| f.num(k).map(|n| (*k, n.round() as i64))) else {
+            continue;
+        };
+        let own = !behind && [GRAIN_HEIGHT, GRAIN_LINEAR_HEIGHT].iter().any(|&m| i64::from(m) == n);
+        let older = n == OLD_DARKEN || (keys.first().is_some_and(|k| k.starts_with("dual")) && n == OLD_ADD);
+        if !own && !older && !(behind && n == BEHIND_NUMBER) && !crate::native::blend_known(n) {
+            file.unread.push(format!("{key}={n} (no such blend mode here: drawn as Normal)"));
+        }
+    }
+    Ok(file)
+}
+
+/// The settings of the file nothing here asked for, split into those kept as the file had them and
+/// those that can't be (not plain values, or past the limits): the names of the latter.
+fn carry(f: &Fields<'_>) -> (Vec<(String, Carried)>, Vec<String>) {
+    let mut carried = Vec::new();
+    let mut left = Vec::new();
+    for key in f.unread() {
+        // (a name that isn't plain text of a sensible length isn't written back either)
+        let name_ok = !key.is_empty() && key.len() <= Carried::MOST_TEXT && !key.chars().any(char::is_control);
+        match carried_value(&f.root, &key).filter(|v| name_ok && v.is_sound()) {
+            Some(value) if carried.len() < Carried::MOST_SETTINGS => carried.push((key, value)),
+            _ => left.push(key),
+        }
+    }
+    (carried, left)
+}
+
+/// The plain value of `key` of an archived object: a switch, a number, a text, nothing, or an object
+/// whose fields are each one of those. None for anything else (a list, a picture, a date, an object
+/// holding objects).
+fn carried_value(object: &Object<'_>, key: &str) -> Option<Carried> {
+    if object.is_null(key) {
+        return Some(Carried::Null);
+    }
+    match object.raw(key)? {
+        Value::Dict(_) => {
+            let inner = object.object(key)?;
+            let classes = inner.class_chain();
+            let mut fields = Vec::new();
+            for name in inner.keys().into_iter().filter(|k| !k.starts_with('$')) {
+                // (a field holding an object isn't plain)
+                if matches!(inner.raw(name), Some(Value::Dict(_) | Value::Array(_))) {
+                    return None;
+                }
+                fields.push((name.to_owned(), carried_value(&inner, name)?));
+            }
+            Some(Carried::Object { classes, fields })
+        }
+        Value::Bool(b) => Some(Carried::Bool(*b)),
+        Value::Int(i) => Some(Carried::Int(*i)),
+        Value::Real(r) => Some(Carried::Real(*r)),
+        Value::String(s) if s == "$null" => Some(Carried::Null),
+        Value::String(s) => Some(Carried::Text(s.clone())),
+        _ => None,
+    }
 }
 
 fn is_straight(points: &[Vec2]) -> bool {
@@ -854,6 +1277,24 @@ pub fn write_set(name: &str, brushes: &[(&Brush, &str, Pictures<'_>)], id: impl 
         add_brush(&mut zip, &format!("{folder}/"), brush, author, pictures);
     }
     zip.finish()
+}
+
+/// A carried value as an archive's: plain values inline, an object as an object of its classes.
+fn carried_to_archive(b: &mut Builder, value: &Carried) -> Value {
+    match value {
+        Carried::Null => Builder::null(),
+        Carried::Bool(v) => Value::Bool(*v),
+        Carried::Int(v) => Value::Int(*v),
+        Carried::Real(v) => Value::Real(*v),
+        Carried::Text(v) => b.string(v),
+        Carried::Object { classes, fields } => {
+            let made: Vec<(String, Value)> =
+                fields.iter().map(|(k, v)| (k.clone(), carried_to_archive(b, v))).collect();
+            let refs: Vec<(&str, Value)> = made.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let chain: Vec<&str> = classes.iter().map(String::as_str).collect();
+            b.object(&chain, refs)
+        }
+    }
 }
 
 /// A brush's files into `zip` under `prefix`.
@@ -990,6 +1431,14 @@ fn add_brush(zip: &mut ZipWriter, prefix: &str, brush: &Brush, author: &str, pic
         put(size, Value::Real(f64::from(place.clamp(0.0, 1.0).powf(SIZE_CURVE))));
         put(opacity, Value::Real(f64::from(alpha.clamp(0.0, 1.0))));
     }
+    // what its file held that no control here is for, as the file had it (a key written above is
+    // this app's, and wins)
+    for (key, value) in brush.carried.iter().filter(|(_, v)| v.is_sound()) {
+        if !fields.iter().any(|(k, _)| k == key) {
+            let v = carried_to_archive(&mut b, value);
+            fields.push((key.clone(), v));
+        }
+    }
     let refs: Vec<(&str, Value)> = fields.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     b.fill(&root, &["SilicaBrush", "ValkyrieBrush", "NSObject"], refs);
     let archive = b.finish(root);
@@ -1025,6 +1474,7 @@ fn add_brush(zip: &mut ZipWriter, prefix: &str, brush: &Brush, author: &str, pic
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plist;
 
     #[test]
     fn conversions_go_both_ways() {
@@ -1586,6 +2036,375 @@ mod tests {
             println!("  {k} = {v:.4}");
         }
     }
+    fn plain_pictures<'a>() -> Pictures<'a> {
+        Pictures {
+            shape_png: b"shape",
+            grain_png: None,
+            metallic_png: None,
+            roughness_png: None,
+            thumbnail_png: b"thumb",
+            author_png: None,
+            signature_png: None,
+            secondary: None,
+        }
+    }
+
+    /// A set of three brushes, in folders BRUSH-0 to BRUSH-2, and their names.
+    fn sample_set() -> (Vec<u8>, Vec<String>) {
+        let brushes: Vec<Brush> =
+            crate::library::library().into_iter().next().unwrap().brushes.into_iter().take(3).collect();
+        let list: Vec<(&Brush, &str, Pictures<'_>)> = brushes.iter().map(|b| (b, "", plain_pictures())).collect();
+        (write_set("Sample", &list, |i| format!("BRUSH-{i}")), brushes.iter().map(|b| b.name.clone()).collect())
+    }
+
+    /// `file`'s entries as `change` leaves them (none: left out), then the `extra` entries.
+    fn rezip(file: &[u8], change: impl Fn(&str, Vec<u8>) -> Option<Vec<u8>>, extra: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let zip = ZipReader::new(file).unwrap();
+        let mut out = ZipWriter::new();
+        for name in zip.names().map(str::to_owned).collect::<Vec<_>>() {
+            if let Some(data) = change(&name, zip.read(&name).unwrap()) {
+                out.add(&name, &data);
+            }
+        }
+        for (name, data) in extra {
+            out.add(name, data);
+        }
+        out.finish()
+    }
+
+    fn list_of(name: &str, folders: &[&str]) -> Vec<u8> {
+        let mut list = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n<key>brushes</key>\n<array>\n",
+        );
+        for f in folders {
+            list.push_str(&format!("<string>{f}</string>\n"));
+        }
+        list.push_str(&format!("</array>\n<key>name</key>\n<string>{name}</string>\n</dict>\n</plist>\n"));
+        list.into_bytes()
+    }
+
+    #[test]
+    fn a_set_holds_the_brushes_its_list_names_in_its_order_not_the_copies_kept_in_them() {
+        let (file, names) = sample_set();
+        let archive = |f: &str| ZipReader::new(&file).unwrap().read(&format!("{f}/Brush.archive")).unwrap();
+        // a reset copy (and a reset copy's dual brush) inside the first brush's folder holding
+        // another brush's archive, and a folder of the file that the list leaves out
+        let file = rezip(
+            &file,
+            |_, d| Some(d),
+            &[
+                ("BRUSH-0/Reset/Brush.archive", archive("BRUSH-2")),
+                ("BRUSH-0/Reset/Sub01/Brush.archive", archive("BRUSH-2")),
+                ("STRAY/Brush.archive", archive("BRUSH-1")),
+            ],
+        );
+        let set = SetFile::open(&file).unwrap();
+        assert_eq!(set.name, "Sample");
+        assert_eq!(set.folders, ["BRUSH-0", "BRUSH-1", "BRUSH-2"]);
+        assert_eq!(set.unlisted, ["STRAY"]);
+        let read: Vec<String> = set.folders.iter().map(|f| set.read(f).unwrap().name).collect();
+        assert_eq!(read, names);
+        // the reset copy made the first brush no other, and no second brush
+        assert!(set.read("BRUSH-0").unwrap().secondary.is_none());
+        assert_eq!(read_set(&file).unwrap().1.len(), 3);
+    }
+
+    #[test]
+    fn a_brush_that_cant_be_read_is_told_of_and_the_rest_still_read() {
+        let (file, names) = sample_set();
+        let file = rezip(
+            &file,
+            |n, d| match n {
+                "BRUSH-1/Brush.archive" => None,
+                "BRUSH-2/Brush.archive" => Some(b"not a plist".to_vec()),
+                _ => Some(d),
+            },
+            &[],
+        );
+        let set = SetFile::open(&file).unwrap();
+        assert_eq!(set.folders.len(), 3);
+        assert_eq!(set.read("BRUSH-1").unwrap_err(), Failure::Missing);
+        assert_eq!(set.read("BRUSH-2").unwrap_err(), Failure::NotABrush);
+        assert_eq!(set.read("BRUSH-0").unwrap().name, names[0]);
+        assert_eq!(read_set(&file).unwrap().1.len(), 1);
+    }
+
+    #[test]
+    fn a_folder_name_that_leads_out_of_the_file_is_refused() {
+        let (file, _) = sample_set();
+        let set = SetFile::open(&file).unwrap();
+        for bad in ["", "  ", "..", "../BRUSH-0", "/BRUSH-0", "a/../../b", "BRUSH-0\\x", "BRUSH\u{0}-0", "./BRUSH-0"] {
+            assert_eq!(set.read(bad).unwrap_err(), Failure::Name, "{bad:?}");
+        }
+        assert_eq!(set.read(&"x".repeat(300)).unwrap_err(), Failure::Name);
+        assert!(set.read("BRUSH-0").is_ok());
+    }
+
+    #[test]
+    fn a_folder_the_list_names_twice_is_read_once_and_a_name_the_file_repeats_reads_its_first() {
+        let (file, names) = sample_set();
+        let archive = |f: &str| ZipReader::new(&file).unwrap().read(&format!("{f}/Brush.archive")).unwrap();
+        let file = rezip(
+            &file,
+            |n, d| Some(if n == "brushset.plist" { list_of("Twice", &["BRUSH-0", "BRUSH-1", "BRUSH-0"]) } else { d }),
+            // a second entry of the same name, holding another brush
+            &[("BRUSH-0/Brush.archive", archive("BRUSH-2"))],
+        );
+        let set = SetFile::open(&file).unwrap();
+        assert_eq!(set.folders, ["BRUSH-0", "BRUSH-1"]);
+        assert_eq!(set.repeated, ["BRUSH-0"]);
+        assert_eq!(set.repeated_entries, 1);
+        assert_eq!(set.read("BRUSH-0").unwrap().name, names[0]);
+    }
+
+    #[test]
+    fn a_name_repeated_with_the_same_contents_is_no_conflict_one_with_other_contents_is() {
+        let (file, names) = sample_set();
+        let archive = |f: &str| ZipReader::new(&file).unwrap().read(&format!("{f}/Brush.archive")).unwrap();
+        // Procreate writes its empty `.empty` markers twice; an entry written twice alike is the same file
+        let alike = rezip(
+            &file,
+            |_, d| Some(d),
+            &[
+                ("BRUSH-0/.empty", vec![]),
+                ("BRUSH-0/.empty", vec![]),
+                ("BRUSH-1/.empty", vec![]),
+                ("BRUSH-1/.empty", vec![]),
+                ("BRUSH-1/Brush.archive", archive("BRUSH-1")),
+            ],
+        );
+        let set = SetFile::open(&alike).unwrap();
+        assert_eq!(set.repeated_entries, 0);
+        assert_eq!(ZipReader::new(&alike).unwrap().repeated_names(), 3);
+        assert_eq!(set.read("BRUSH-1").unwrap().name, names[1]);
+        // a repeat holding something else is told of, and the first is still the one read
+        let other = rezip(
+            &alike,
+            |_, d| Some(d),
+            &[("BRUSH-1/Brush.archive", archive("BRUSH-2")), ("BRUSH-0/.empty", b"not empty".to_vec())],
+        );
+        let set = SetFile::open(&other).unwrap();
+        assert_eq!(set.repeated_entries, 2);
+        assert_eq!(set.read("BRUSH-1").unwrap().name, names[1]);
+    }
+
+    #[test]
+    fn an_archive_or_an_image_past_the_limits_is_refused_not_unpacked() {
+        let (file, names) = sample_set();
+        let archive_too_big =
+            rezip(&file, |n, d| Some(if n == "BRUSH-1/Brush.archive" { vec![0; MOST_ARCHIVE + 1] } else { d }), &[]);
+        let set = SetFile::open(&archive_too_big).unwrap();
+        assert_eq!(set.read("BRUSH-1").unwrap_err(), Failure::TooLarge);
+        assert_eq!(set.read("BRUSH-0").unwrap().name, names[0]);
+
+        // an image of the brush's own that is too large is left out, and said to be
+        let image_too_big =
+            rezip(&file, |n, d| Some(if n == "BRUSH-0/Shape.png" { vec![0; MOST_IMAGE + 1] } else { d }), &[]);
+        let read = SetFile::open(&image_too_big).unwrap().read("BRUSH-0").unwrap();
+        assert_eq!(read.shape, Texture::None);
+        assert_eq!(read.problems, [Problem::Image(Role::Shape, Failure::TooLarge)]);
+        // the same image within the limits reads
+        let fine = SetFile::open(&file).unwrap().read("BRUSH-0").unwrap();
+        assert!(matches!(fine.shape, Texture::Image { .. }));
+        assert!(fine.problems.is_empty());
+    }
+
+    #[test]
+    fn a_damaged_entry_is_told_of_not_passed_over() {
+        let (file, _) = sample_set();
+        // a stored entry's bytes cut short: the directory says more than the file holds
+        let mut cut = file.clone();
+        let at = cut.windows(5).position(|w| w == b"shape").unwrap();
+        cut.truncate(at);
+        assert!(SetFile::open(&cut).is_none() || read_set(&cut).is_none_or(|(_, b)| b.len() < 3));
+    }
+
+    #[test]
+    fn a_dual_brush_that_wont_read_is_told_of() {
+        let (file, _) = sample_set();
+        let file = rezip(&file, |_, d| Some(d), &[("BRUSH-0/Sub01/Brush.archive", b"junk".to_vec())]);
+        let set = SetFile::open(&file).unwrap();
+        let read = set.read("BRUSH-0").unwrap();
+        assert!(read.secondary.is_none());
+        assert_eq!(read.problems, [Problem::Second(Failure::NotABrush)]);
+        // a brush with no folder for a second has nothing to tell
+        assert!(set.read("BRUSH-1").unwrap().problems.is_empty());
+    }
+
+    #[test]
+    fn a_dual_brush_that_reads_comes_with_its_brush() {
+        let mut brush = Brush::round_pen();
+        brush.secondary = Some(Box::new(Brush { name: "Second".into(), ..Brush::round_pen() }));
+        let pictures = Pictures { secondary: Some(Box::new(plain_pictures())), ..plain_pictures() };
+        let file = write_set("Dual", &[(&brush, "", pictures)], |i| format!("B{i}"));
+        let set = SetFile::open(&file).unwrap();
+        let read = set.read("B0").unwrap();
+        assert_eq!(read.secondary.as_ref().map(|s| s.name.as_str()), Some("Second"));
+        assert!(read.problems.is_empty());
+        // its folder holds the second's files: it is no brush of the set
+        assert_eq!(set.folders, ["B0"]);
+        assert!(set.unlisted.is_empty());
+    }
+
+    /// `file`'s brush `BRUSH-0` with `add` run on its archive's objects and root fields.
+    fn with_added_settings(file: &[u8], add: impl FnOnce(&mut Vec<Value>, &mut Vec<(String, Value)>)) -> Vec<u8> {
+        let archive = ZipReader::new(file).unwrap().read("BRUSH-0/Brush.archive").unwrap();
+        let mut value = plist::read(&archive).unwrap();
+        let Value::Dict(top) = &mut value else { panic!("a dictionary") };
+        let root = top.iter().find(|(k, _)| k == "$top").and_then(|(_, v)| v.get("root")?.as_uid()).unwrap();
+        let (_, Value::Array(objects)) = top.iter_mut().find(|(k, _)| k == "$objects").unwrap() else {
+            panic!("objects")
+        };
+        let mut fields = match objects.get(root as usize) {
+            Some(Value::Dict(fields)) => fields.clone(),
+            _ => panic!("the root"),
+        };
+        add(objects, &mut fields);
+        objects[root as usize] = Value::Dict(fields);
+        rezip(file, |n, d| Some(if n == "BRUSH-0/Brush.archive" { plist::write(&value) } else { d }), &[])
+    }
+
+    /// An archived object of `classes` (itself first) with `fields`, its reference.
+    fn archived(objects: &mut Vec<Value>, classes: &[&str], mut fields: Vec<(&str, Value)>) -> Value {
+        objects.push(Value::Dict(vec![
+            ("$classes".to_owned(), Value::Array(classes.iter().map(|c| Value::String((*c).to_owned())).collect())),
+            ("$classname".to_owned(), Value::String(classes[0].to_owned())),
+        ]));
+        let class = Value::Uid(objects.len() as u64 - 1);
+        fields.push(("$class", class));
+        objects.push(Value::Dict(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()));
+        Value::Uid(objects.len() as u64 - 1)
+    }
+
+    #[test]
+    fn what_a_file_holds_that_nothing_reads_is_kept_and_written_out_again() {
+        let (file, _) = sample_set();
+        // what we write is all read back
+        let clean = read_in(&ZipReader::new(&file).unwrap(), "BRUSH-0/").unwrap();
+        assert_eq!((clean.unread, clean.carried), (Vec::<String>::new(), Vec::new()));
+        // settings some other version of the app keeps: a number, a switch, a count, a text, a "nothing",
+        // and an object of plain fields (the kind of a barrel roll's response)
+        let changed = with_added_settings(&file, |objects, fields| {
+            fields.push(("futureSetting".to_owned(), Value::Real(0.5)));
+            fields.push(("futureSwitch".to_owned(), Value::Bool(true)));
+            fields.push(("futureCount".to_owned(), Value::Int(-7)));
+            objects.push(Value::String("a note".to_owned()));
+            fields.push(("futureNote".to_owned(), Value::Uid(objects.len() as u64 - 1)));
+            fields.push(("futureNothing".to_owned(), Value::Uid(0)));
+            let roll = archived(
+                objects,
+                &["ValkyrieBrushRollParameters", "NSObject"],
+                vec![
+                    ("mode", Value::Int(1)),
+                    ("activationOrigin", Value::Real(3.5)),
+                    ("activationRange", Value::Real(0.25)),
+                    ("activationFalloff", Value::Real(1.5)),
+                ],
+            );
+            fields.push(("futureRollParameters".to_owned(), roll));
+            // (one the reader has a place for is not carried, whether or not anything draws by it)
+            fields.push(("dynamicsRollSize".to_owned(), Value::Real(0.25)));
+        });
+        let first = SetFile::open(&changed).unwrap().read("BRUSH-0").unwrap();
+        assert!(first.unread.is_empty(), "lost: {:?}", first.unread);
+        let roll = Carried::Object {
+            classes: vec!["ValkyrieBrushRollParameters".into(), "NSObject".into()],
+            fields: vec![
+                ("activationFalloff".into(), Carried::Real(1.5)),
+                ("activationOrigin".into(), Carried::Real(3.5)),
+                ("activationRange".into(), Carried::Real(0.25)),
+                ("mode".into(), Carried::Int(1)),
+            ],
+        };
+        let mut got = first.carried.clone();
+        // (an object's fields in the order the archive keeps them)
+        if let Some((_, Carried::Object { fields, .. })) = got.iter_mut().find(|(k, _)| k == "futureRollParameters") {
+            fields.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let keys: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["futureCount", "futureNote", "futureNothing", "futureRollParameters", "futureSetting", "futureSwitch"]
+        );
+        assert_eq!(got[0].1, Carried::Int(-7));
+        assert_eq!(got[1].1, Carried::Text("a note".into()));
+        assert_eq!(got[2].1, Carried::Null);
+        assert_eq!(got[3].1, roll);
+        assert_eq!(got[4].1, Carried::Real(0.5));
+        assert_eq!(got[5].1, Carried::Bool(true));
+        // a brush that holds them writes them out again, and the file read once more holds the same
+        let brush = Brush { carried: first.carried.clone(), ..Brush::round_pen() };
+        let again = read_in(&ZipReader::new(&write(&brush, "", &plain_pictures())).unwrap(), "").unwrap();
+        assert!(again.unread.is_empty(), "lost: {:?}", again.unread);
+        assert_eq!(again.carried, first.carried);
+        // a key this app writes itself keeps this app's value, not a carried one
+        let clash =
+            Brush { carried: vec![("name".into(), Carried::Text("not the name".into()))], ..Brush::round_pen() };
+        let named = super::read(&write(&clash, "", &plain_pictures())).unwrap();
+        assert_eq!(named.name, clash.name);
+    }
+
+    #[test]
+    fn settings_that_cant_be_kept_are_listed_as_lost() {
+        let (file, _) = sample_set();
+        let changed = with_added_settings(&file, |objects, fields| {
+            // a list, an object holding an object, a text too long, a number that is not one
+            let list =
+                archived(objects, &["NSArray", "NSObject"], vec![("NS.objects", Value::Array(vec![Value::Real(1.0)]))]);
+            fields.push(("aList".to_owned(), list));
+            let inner = archived(objects, &["Inner", "NSObject"], vec![("v", Value::Int(1))]);
+            let outer = archived(objects, &["Outer", "NSObject"], vec![("inner", inner)]);
+            fields.push(("anObjectInAnObject".to_owned(), outer));
+            objects.push(Value::String("x".repeat(Carried::MOST_TEXT + 1)));
+            fields.push(("aLongText".to_owned(), Value::Uid(objects.len() as u64 - 1)));
+            fields.push(("notANumber".to_owned(), Value::Real(f64::NAN)));
+            fields.push(("fine".to_owned(), Value::Int(3)));
+        });
+        let read = SetFile::open(&changed).unwrap().read("BRUSH-0").unwrap();
+        assert_eq!(read.unread, ["aList", "aLongText", "anObjectInAnObject", "notANumber"]);
+        assert_eq!(read.carried, [("fine".to_owned(), Carried::Int(3))]);
+    }
+
+    #[test]
+    fn no_more_settings_are_kept_than_the_limit_and_the_rest_are_listed_as_lost() {
+        let (file, _) = sample_set();
+        let most = Carried::MOST_SETTINGS;
+        let changed = with_added_settings(&file, |_, fields| {
+            for i in 0..most + 5 {
+                fields.push((format!("setting{i:03}"), Value::Int(i as i64)));
+            }
+        });
+        let read = SetFile::open(&changed).unwrap().read("BRUSH-0").unwrap();
+        assert_eq!((read.carried.len(), read.unread.len()), (most, 5));
+        assert_eq!(read.unread.first().map(String::as_str), Some(format!("setting{most:03}").as_str()));
+    }
+
+    #[test]
+    fn a_stock_picture_the_file_doesnt_hold_reads_as_its_name() {
+        let mut brush = Brush::round_pen();
+        brush.stock.shape = Some(crate::brush::StockImage::named("Procreate_Library/Kombu_Shape.png", true));
+        brush.stock.grain = Some(crate::brush::StockImage::named("Brush-Preset-Blank.png", false));
+        let file = write_set("Stock", &[(&brush, "", plain_pictures())], |i| format!("B{i}"));
+        let read = SetFile::open(&file).unwrap().read("B0").unwrap();
+        assert_eq!(read.shape, Texture::Stock { name: "Procreate_Library/Kombu_Shape.png".into(), inverted: true });
+        assert_eq!(read.grain, Texture::Stock { name: "Brush-Preset-Blank.png".into(), inverted: false });
+        assert!(read.problems.is_empty());
+    }
+
+    #[test]
+    fn an_xml_list_and_a_binary_one_both_read() {
+        let (file, _) = sample_set();
+        let xml = SetFile::open(&file).unwrap().folders;
+        // the same list as a binary property list
+        let list = Value::Dict(vec![
+            ("name".to_owned(), Value::String("Binary".to_owned())),
+            ("brushes".to_owned(), Value::Array(xml.iter().map(|f| Value::String(f.clone())).collect())),
+        ]);
+        let binary = rezip(&file, |n, d| Some(if n == "brushset.plist" { plist::write(&list) } else { d }), &[]);
+        let set = SetFile::open(&binary).unwrap();
+        assert_eq!((set.name.as_str(), set.folders.len()), ("Binary", 3));
+    }
+
     #[test]
     fn a_size_past_what_the_controls_reach_is_kept_to_their_end() {
         let mut b = Brush::round_pen();
@@ -1598,5 +2417,260 @@ mod tests {
         let mut again = b.clone();
         again.set_setting("max_size", b.setting("max_size"));
         assert!((again.max_size - b.max_size).abs() < 1e-3 * b.max_size);
+    }
+
+    /// A stroke across 700 px, wiggling, that a finger lays (pressure, tilt and the rest as a
+    /// touch screen gives them: full and none) or a pen does (all of them changing).
+    fn trace(pen: bool, samples: usize) -> Vec<crate::input::Sample> {
+        (0..=samples)
+            .map(|i| {
+                let t = i as f32 / samples as f32;
+                let at = Vec2::new(40.0 + 700.0 * t, 200.0 + 80.0 * (t * 9.0).sin());
+                let mut s = crate::input::Sample::at(
+                    at,
+                    if pen { 0.05 + 0.95 * t } else { 1.0 },
+                    i as f64 * 150.0 / samples as f64,
+                );
+                if pen {
+                    s.tilt = 1.3 * t;
+                    s.azimuth = 6.0 * t;
+                    s.roll = 3.0 * t;
+                }
+                s
+            })
+            .collect()
+    }
+
+    /// Whether anything a stamp holds is not a number (a stamp shows as text, its numbers as they
+    /// are: "NaN", "inf" or "-inf" among them).
+    fn has_no_number(stamp: &crate::stroke::Stamp) -> bool {
+        format!("{stamp:?}")
+            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '.'))
+            .any(|t| matches!(t, "NaN" | "inf" | "-inf"))
+    }
+
+    #[test]
+    fn the_check_for_a_stamp_that_is_not_a_number_sees_one() {
+        use crate::stroke::Stamp;
+        let round = |radius: f32, alpha: f32| Stamp::round(Vec2::new(1.0, 2.0), radius, alpha);
+        assert!(!has_no_number(&round(5.0, 0.5)));
+        assert!(has_no_number(&round(f32::NAN, 0.5)));
+        assert!(has_no_number(&round(5.0, f32::INFINITY)));
+        assert!(has_no_number(&round(f32::NEG_INFINITY, 0.5)));
+        assert!(has_no_number(&Stamp::round(Vec2::new(f32::NAN, 2.0), 5.0, 0.5)));
+    }
+
+    /// Every setting the files keep, with the numbers a file can hold at and past its ends (and a
+    /// damaged one's): a brush made of it draws finite stamps, and a bounded number of them, under a
+    /// finger or a pen, small or big, over a short stroke or a long one. Zero spacing among them.
+    #[test]
+    fn every_setting_at_and_past_its_ends_draws_finite_stamps_in_bounded_number() {
+        use crate::input::Pointer;
+        use crate::stroke::StrokeBuilder;
+        // the most stamps a stroke of this length may make: a stamp every quarter pixel (the least
+        // gap) as many times over as a stamp may be counted
+        let length = 760.0_f32;
+        let most = (length / 0.25) as usize * crate::studio::MAX_COUNT as usize;
+        let mut fattest = (0, String::new());
+        for &(control, key, kept) in PLAIN {
+            for file_value in [-1.0e9, -1.0, 0.0, 0.5, 1.0, 2.0, 100.0, 1.0e9, f64::NAN, f64::INFINITY] {
+                let mut brush = Brush::round_pen();
+                brush.set_setting(control, to_control(kept, file_value));
+                for (pen, samples, diameter) in
+                    [(false, 60, 40.0), (true, 60, 4.0), (false, 700, 400.0), (true, 8, 2000.0)]
+                {
+                    let mut builder = StrokeBuilder::new(
+                        brush.clone(),
+                        diameter,
+                        if pen { Pointer::Stylus } else { Pointer::Finger },
+                    );
+                    let mut stamps = builder.add(&trace(pen, samples));
+                    stamps.extend(builder.finish());
+                    let what = format!(
+                        "{control} ({key}) = {file_value} in the file, {} with {samples} samples, {diameter} px",
+                        if pen { "a pen" } else { "a finger" }
+                    );
+                    assert!(stamps.len() <= most, "{} stamps: {what}", stamps.len());
+                    if stamps.len() > fattest.0 {
+                        fattest = (stamps.len(), what.clone());
+                    }
+                    if let Some(bad) = stamps.iter().find(|s| has_no_number(s)) {
+                        panic!("{what}: a stamp that is not a number: {bad:?}");
+                    }
+                }
+            }
+        }
+        eprintln!("most stamps in a stroke of {length} px: {} ({})", fattest.0, fattest.1);
+    }
+
+    /// A brush of one archive, its name and `fields` the only keys it holds.
+    fn read_fields(fields: Vec<(&str, Value)>) -> BrushFile {
+        let mut b = Builder::new();
+        let root = b.reserve();
+        let name = b.string("Fixture");
+        let mut all = vec![("name", name)];
+        all.extend(fields);
+        b.fill(&root, &["SilicaBrush", "NSObject"], all);
+        let mut zip = ZipWriter::new();
+        zip.add("Brush.archive", &b.finish(root));
+        read(&zip.finish()).unwrap()
+    }
+
+    /// The last value a file's controls give `key`.
+    fn control_of(file: &BrushFile, key: &str) -> Option<f32> {
+        file.settings.iter().rev().find(|(k, _)| k == key).map(|(_, v)| *v)
+    }
+
+    #[test]
+    fn a_combined_brush_comes_with_its_second_brush_and_the_way_the_two_combine() {
+        // the ways of combining that a real set's five combined brushes use: Normal, Linear Burn,
+        // Color Dodge and Darken (each written, read again with both brushes)
+        for mode in [BlendMode::Normal, BlendMode::LinearBurn, BlendMode::ColorDodge, BlendMode::Darken] {
+            let mut second = Brush::round_pen();
+            second.set_setting("roundness", 0.5);
+            let mut brush = Brush::round_pen();
+            brush.secondary = Some(Box::new(second));
+            brush.set_setting("dual_blend", mode.id() as f32);
+            let pictures = Pictures { secondary: Some(Box::new(plain_pictures())), ..plain_pictures() };
+            let back = read(&write(&brush, "", &pictures)).unwrap();
+            let second = back.secondary.as_deref().unwrap_or_else(|| panic!("{mode:?}: no second brush"));
+            // the second is read as the brush it is (its own settings), and the main's way of
+            // combining is what the file named
+            assert_eq!(control_of(second, "roundness"), Some(0.5), "{mode:?}");
+            assert_eq!(control_of(&back, "dual_blend"), Some(mode.id() as f32), "{mode:?}");
+            // as a brush, with the second set to combine so
+            let mut made = Brush::round_pen();
+            made.set_settings(back.settings.iter().map(|(k, v)| (k.as_str(), *v)));
+            assert_eq!(made.setting("dual_blend"), mode.id() as f32, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_newer_blend_number_decides_how_a_second_combines_and_the_older_stands_alone() {
+        let dual = |fields: Vec<(&str, Value)>| control_of(&read_fields(fields), "dual_blend");
+        let id = |m: BlendMode| Some(m.id() as f32);
+        let number = |m: BlendMode| Value::Int(crate::native::blend_to(m));
+        // the newer key alone; the older alone (Darken is 19 there and 34 in the newer; Add, which
+        // a second no longer combines by, reads as Normal)
+        assert_eq!(dual(vec![("dualBlendModeExtended", Value::Int(DARKEN))]), id(BlendMode::Darken));
+        assert_eq!(dual(vec![("dualBlendMode", Value::Int(OLD_DARKEN))]), id(BlendMode::Darken));
+        assert_eq!(dual(vec![("dualBlendMode", Value::Int(OLD_ADD))]), id(BlendMode::Normal));
+        assert_eq!(dual(vec![("dualBlendModeExtended", number(BlendMode::LinearBurn))]), id(BlendMode::LinearBurn));
+        assert_eq!(dual(vec![("dualBlendModeExtended", number(BlendMode::ColorDodge))]), id(BlendMode::ColorDodge));
+        // both, the older saying Darken and the newer Color Dodge: the newer's
+        assert_eq!(
+            dual(vec![
+                ("dualBlendMode", Value::Int(OLD_DARKEN)),
+                ("dualBlendModeExtended", number(BlendMode::ColorDodge))
+            ]),
+            id(BlendMode::ColorDodge)
+        );
+        // neither: no word on it, so the brush combines as a new one does (normally)
+        assert_eq!(dual(vec![]), None);
+        let mut made = Brush::round_pen();
+        made.set_settings(read_fields(vec![]).settings.iter().map(|(k, v)| (k.as_str(), *v)));
+        assert_eq!(made.setting("dual_blend"), BlendMode::Normal.id() as f32);
+    }
+
+    #[test]
+    fn a_blend_number_no_mode_has_is_told_of_as_lost_and_the_known_ones_are_not() {
+        let lost = |fields: Vec<(&str, Value)>| read_fields(fields).unread;
+        // none of these is told of: a layer's mode, behind, the older Darken and Add (a second's), the
+        // grain's own modes
+        for fields in [
+            vec![("extendedBlend2", Value::Int(9))],
+            vec![("blendMode", Value::Int(BEHIND_NUMBER))],
+            vec![("burntEdgesBlendMode", Value::Int(1))],
+            vec![("dualBlendMode", Value::Int(OLD_ADD))],
+            vec![("dualBlendMode", Value::Int(OLD_DARKEN))],
+            vec![("grainBlendModeExtended", Value::Int(i64::from(GRAIN_HEIGHT)))],
+            vec![("dualBlendModeExtended", Value::Int(i64::from(GRAIN_LINEAR_HEIGHT)))],
+        ] {
+            assert_eq!(lost(fields.clone()), Vec::<String>::new(), "{fields:?}");
+        }
+        // one no mode has is: it reads as Normal, and the file's number is in what is said
+        let told = lost(vec![("extendedBlend2", Value::Int(77)), ("dualBlendMode", Value::Int(76))]);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told.iter().any(|t| t.starts_with("extendedBlend2=77 ")), "{told:?}");
+        assert!(told.iter().any(|t| t.starts_with("dualBlendMode=76 ")), "{told:?}");
+        let file = read_fields(vec![("extendedBlend2", Value::Int(77))]);
+        assert_eq!(control_of(&file, "blend_mode"), Some(BlendMode::Normal.id() as f32));
+        // only the key the reader goes by counts: an older key under a newer that is known is no loss
+        assert!(lost(vec![("extendedBlend2", Value::Int(9)), ("blendMode", Value::Int(77))]).is_empty());
+    }
+
+    #[test]
+    fn a_zero_spacing_is_a_valid_one_it_draws_a_bounded_run_of_stamps() {
+        use crate::input::Pointer;
+        use crate::stroke::StrokeBuilder;
+        let file = read_fields(vec![("plotSpacing", Value::Real(0.0)), ("plotSpacingVersion", Value::Int(1))]);
+        // read as the least spacing there is, not left out and not taken for a missing key
+        assert_eq!(control_of(&file, "spacing"), Some(0.0));
+        let mut brush = Brush::round_pen();
+        brush.set_settings(file.settings.iter().map(|(k, v)| (k.as_str(), *v)));
+        assert_eq!(brush.setting("spacing"), 0.0);
+        // drawn: stamps (a stroke is not empty) and not endless ones, finite, under a finger or a pen
+        let most = (760.0_f32 / 0.25) as usize * crate::studio::MAX_COUNT as usize;
+        for (pen, samples, diameter) in [(false, 60, 40.0), (true, 60, 4.0), (false, 700, 400.0), (true, 8, 2000.0)] {
+            let mut builder =
+                StrokeBuilder::new(brush.clone(), diameter, if pen { Pointer::Stylus } else { Pointer::Finger });
+            let mut stamps = builder.add(&trace(pen, samples));
+            stamps.extend(builder.finish());
+            let what = format!("{} with {samples} samples at {diameter} px", if pen { "a pen" } else { "a finger" });
+            assert!(!stamps.is_empty(), "no stamps: {what}");
+            assert!(stamps.len() <= most, "{} stamps: {what}", stamps.len());
+            assert!(stamps.iter().all(|s| !has_no_number(s)), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_number_past_the_end_of_its_control_is_told_of_and_the_ends_themselves_are_not() {
+        // jitter: the file's number is 3 x the control^2.2, so a control of 2 (200%) is 13.78 in the file
+        // and the control's end (1) is 3
+        let held = held_at_the_end("jitter_lateral", 2.0).expect("past the end");
+        assert_eq!(held.key, "plotJitter");
+        assert!((held.file - 3.0 * 2f64.powf(2.2)).abs() < 1e-3, "{held:?}");
+        assert!((held.held - 3.0).abs() < 1e-3, "{held:?}");
+        assert!(held_at_the_end("jitter_lateral", 1.0).is_none());
+        assert!(held_at_the_end("jitter_lateral", 0.0).is_none());
+        // a choice, and a control no file has, have no end of this kind
+        assert!(held_at_the_end("blend_mode", 99.0).is_none());
+        assert!(held_at_the_end("no such control", 99.0).is_none());
+        // for every control: its two ends, and every number between, are never told of; one past
+        // either end is told of with the end it is held at
+        let mut past = 0;
+        for &(control, key, kept) in PLAIN {
+            if matches!(kept, Kept::Whole | Kept::Switch | Kept::LastTwoSwapped) {
+                continue;
+            }
+            let Some((least, most)) = control_range(control) else { continue };
+            for k in 0..=10 {
+                let at = least + (most - least) * k as f32 / 10.0;
+                assert!(held_at_the_end(control, at).is_none(), "{control} ({key}) at {at} of {least}..{most}");
+            }
+            let width = most - least;
+            for (value, end) in [(most + 0.5 * width, most), (least - 0.5 * width, least)] {
+                let held = held_at_the_end(control, value)
+                    .unwrap_or_else(|| panic!("{control} at {value} of {least}..{most}"));
+                assert_eq!(held.key, key);
+                assert!(
+                    (held.held - number_of(to_file(kept, end))).abs() < 1e-3 * held.held.abs().max(1.0),
+                    "{control}: {held:?}"
+                );
+                past += 1;
+            }
+        }
+        // (a good many controls have an end, so the loop was no empty one)
+        assert!(past > 100, "{past}");
+    }
+
+    /// The number a file value holds.
+    fn number_of(v: Value) -> f64 {
+        match v {
+            Value::Real(r) => r,
+            Value::Int(i) => i as f64,
+            Value::Bool(b) => f64::from(u8::from(b)),
+            _ => f64::NAN,
+        }
     }
 }

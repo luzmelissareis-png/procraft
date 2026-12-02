@@ -736,6 +736,11 @@ const BLENDS: [(i64, BlendMode); 27] = [
     (34, BlendMode::Darken),
 ];
 
+/// Whether a blend number is one a mode here has (any other reads as Normal).
+pub(crate) fn blend_known(n: i64) -> bool {
+    BLENDS.iter().any(|(id, _)| *id == n)
+}
+
 pub(crate) fn blend_from(n: i64) -> BlendMode {
     BLENDS.iter().find(|(id, _)| *id == n).map_or(BlendMode::Normal, |(_, m)| *m)
 }

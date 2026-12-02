@@ -9,6 +9,373 @@ fn sample(x: f32, y: f32, t: f64) -> PenSample {
     PenSample { x, y, pressure: 1.0, tilt: 0.0, orientation: 0.0, time_ms: t, roll: 0.0 }
 }
 
+/// Manual memory regression using an imported brush set on a real 10,000-pixel canvas.
+/// BRUSH_SET is required; BRUSH_MATCH selects one name, or "list" lists imported brushes.
+#[test]
+#[ignore]
+fn imported_brush_memory_at_10k() {
+    let path = std::env::var("BRUSH_SET").expect("BRUSH_SET must name the imported brush set");
+    let wanted = std::env::var("BRUSH_MATCH").unwrap_or_else(|_| "Kombu".into());
+    let side = if wanted == "list" { 64 } else { 10_000 };
+    let s = session(side, side).expect("this measurement requires a GPU");
+    let set = s.import_any_brushes(std::fs::read(&path).unwrap(), Some("test.brushset".into()), 0).unwrap();
+    let library = s.brush_library();
+    if wanted == "list" {
+        for b in &library[set as usize].brushes {
+            eprintln!("BRUSH\t{}\t{}\tdual={}", b.index, b.name, s.brush_is_dual(set, b.index));
+        }
+        return;
+    }
+    let brush = library[set as usize].brushes.iter().find(|b| b.name == wanted).expect("brush name not found");
+    assert!(s.select_brush(set, brush.index));
+    s.set_color(0.8, 0.2, 0.1);
+    s.set_brush_size(0.15);
+    s.set_brush_opacity(1.0);
+    let draw = |s: &CanvasSession, label: &str| {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render_finished(gpu, &mut st.doc);
+        gpu.flush();
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        assert!(!canvas.take_smudge_refused(), "stroke was refused");
+        eprintln!("MEASURE\t{wanted}\t{label}\ttextures={}\tpieces={}", canvas.texture_bytes(), canvas.pieces_sent());
+        if let Some(report) = gpu.device.generate_allocator_report() {
+            eprintln!("TOTAL\tallocated={}\treserved={}", report.total_allocated_bytes, report.total_reserved_bytes);
+            for a in report.allocations {
+                if a.name.contains("wet pass") || a.name.contains("smudge stamp") || a.name.contains("second stroke") {
+                    eprintln!("ALLOCATION\t{}\t{}", a.name, a.size);
+                }
+            }
+        }
+    };
+    draw(&s, "before");
+    let at = |i: usize| {
+        let t = i as f32 / 120.0;
+        let mut p = sample(4000.0 + t * 1200.0, 4800.0 + (t * 6.0).sin() * 120.0, i as f64 * 8.0);
+        p.pressure = (std::f32::consts::PI * t).sin().max(0.15);
+        p
+    };
+    s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+    s.stroke_add((1..60).map(at).collect());
+    draw(&s, "live");
+    s.stroke_add((60..120).map(at).collect());
+    s.stroke_end(vec![at(120)]);
+    draw(&s, "committed");
+    let mut guard = s.shared.lock();
+    let st = &mut *guard;
+    let canvas = st.canvas.as_mut().unwrap();
+    let gpu = st.gpu.as_ref().unwrap();
+    let pixels = canvas
+        .read_layer_part(gpu, st.doc.current(), procraft_engine::geom::IRect { x0: 3000, y0: 3800, x1: 6200, y1: 5800 })
+        .unwrap();
+    let painted = pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+    assert!(painted > 0, "stroke rendered no pixels");
+    eprintln!("PAINTED\t{wanted}\t{painted}");
+}
+
+/// What the GPU holds for the canvas once everything queued is done (its textures, in bytes).
+fn canvas_textures(s: &CanvasSession) -> u64 {
+    let mut guard = s.shared.lock();
+    let st = &mut *guard;
+    let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+    canvas.render_finished(gpu, &mut st.doc);
+    gpu.flush();
+    assert_eq!(gpu.errors(), 0, "GPU validation errors");
+    canvas.texture_bytes()
+}
+
+/// Insert a photo on a canvas as large as a phone's biggest (here 4100 x 4100: its four caches
+/// are more than they may take): the new layer's texture, then Transform's one more copy of it,
+/// and nothing else (on a 10000 x 10000 canvas the caches were 1.5 GB of the 3.8 GB this took,
+/// which an 8 GB phone didn't have to give).
+#[test]
+fn a_photo_put_on_a_big_canvas_takes_a_layers_texture_and_no_caches() {
+    use crate::transform::TransformHandle;
+    let Some(s) = session(4100, 800) else { return };
+    // as the app has them: the layers' textures budgeted, the composite made around caches
+    s.shared.lock().canvas.as_mut().unwrap().set_resident_budget(2 << 30);
+    let layer = 4100 * 4100 * 4;
+    let before = canvas_textures(&s);
+    let photo = crate::layers::ThumbnailImage { width: 600, height: 400, rgba: vec![200; 600 * 400 * 4] };
+    assert!(s.insert_image(photo, false).is_some());
+    let inserted = canvas_textures(&s);
+    assert!(inserted > before, "a layer's texture");
+    assert!(
+        inserted - before <= layer + layer / 8,
+        "the layer's texture and no more: {} MiB",
+        (inserted - before) >> 20
+    );
+    assert!(!s.shared.lock().canvas.as_ref().unwrap().composites_cached(), "no caches");
+    assert!(s.transform_begin().is_some());
+    s.transform_grab(TransformHandle::Move, 400.0, 400.0);
+    s.transform_drag(430.0, 420.0);
+    s.transform_release();
+    let moved = canvas_textures(&s);
+    assert!(moved - inserted <= layer + layer / 8, "one more copy of the layer: {} MiB", (moved - inserted) >> 20);
+    s.transform_end(true);
+    let done = canvas_textures(&s);
+    assert!(
+        done - before <= layer + layer / 8 + (50 << 20),
+        "the layer and the undo step: {} MiB",
+        (done - before) >> 20
+    );
+}
+
+/// What the GPU holds, bytes as its allocator counts them (the pictures' textures and every
+/// buffer), once everything queued is done; none where the backend can't say.
+fn gpu_held(s: &CanvasSession) -> Option<u64> {
+    let mut guard = s.shared.lock();
+    let st = &mut *guard;
+    let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+    canvas.render_finished(gpu, &mut st.doc);
+    gpu.flush();
+    assert_eq!(gpu.errors(), 0, "GPU validation errors");
+    gpu.device.generate_allocator_report().map(|r| r.total_allocated_bytes)
+}
+
+/// A save of a canvas whose layer takes more than 128 MiB (the copy a transform is made from and
+/// the scratch texture an undo goes through are each a layer's size, 381 MB at 10000 x 10000) lets
+/// go of what is kept only for next time, before it reads the layers; a canvas of a smaller layer
+/// keeps them. What was let go is made again, and the picture is as it was.
+#[test]
+fn a_save_of_a_huge_canvas_lets_go_of_what_is_kept_for_next_time_and_a_small_ones_does_not() {
+    use crate::transform::TransformHandle;
+    for (side, huge) in [(5800u32, true), (3000, false)] {
+        let Some(s) = session(side, 600) else { return };
+        let layer = u64::from(side) * u64::from(side) * 4;
+        let dir = std::env::temp_dir().join(format!("procraft-huge-save-{side}-{}", std::process::id()));
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        let photo = crate::layers::ThumbnailImage { width: 300, height: 200, rgba: vec![200; 300 * 200 * 4] };
+        assert!(s.insert_image(photo, false).is_some());
+        assert!(s.transform_begin().is_some());
+        let middle = side as f32 / 2.0;
+        s.transform_grab(TransformHandle::Move, middle, middle);
+        s.transform_drag(middle + 30.0, middle + 20.0);
+        s.transform_release();
+        s.transform_end(true);
+        // an undo goes through the scratch texture
+        s.undo();
+        s.redo();
+        let composite = |s: &CanvasSession| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            canvas.render_finished(gpu, &mut st.doc);
+            canvas.read_composite(gpu).unwrap()
+        };
+        let shown = composite(&s);
+        let Some(before) = gpu_held(&s) else { return };
+        assert!(s.save_if_idle(path.clone()).unwrap());
+        let after = gpu_held(&s).unwrap();
+        let freed = before.saturating_sub(after);
+        eprintln!("{side} x {side}: the GPU held {} MiB, a save lets go of {} MiB", before >> 20, freed >> 20);
+        if huge {
+            assert!(
+                freed >= layer,
+                "{side}: {} MiB let go of {} MiB, a layer is {} MiB",
+                freed >> 20,
+                before >> 20,
+                layer >> 20
+            );
+        } else {
+            assert!(freed < layer / 2, "{side}: {} MiB let go, a layer is {} MiB", freed >> 20, layer >> 20);
+        }
+        // made again when wanted: the work goes on, and the picture is the same
+        assert!(composite(&s) == shown);
+        s.undo();
+        s.redo();
+        assert!(composite(&s) == shown);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Manual memory measurement of putting a photo on a canvas and transforming it, as the app's
+/// Insert a photo does. `CANVAS_SIDE` (10000), `PHOTO_W` x `PHOTO_H` (4000 x 3000),
+/// `DEVICE_RAM_MB` (7400, which sets the budgets as the app does), `LIST=1` for the biggest
+/// allocations by name. Run with `--ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn photo_insert_memory() {
+    use crate::transform::TransformHandle;
+    let env = |name: &str, default: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let side = env("CANVAS_SIDE", 10_000);
+    let (pw, ph) = (env("PHOTO_W", 4000), env("PHOTO_H", 3000));
+    // the budgets the Android app sets from the device's RAM (half for layers, a quarter resident)
+    let ram = u64::from(env("DEVICE_RAM_MB", 7400)) << 20;
+    procraft_engine::document::set_layer_budget(ram / 2);
+    crate::layers::set_resident_budget(ram / 4);
+    let s = session(side, 1000).expect("this measurement requires a GPU");
+    // `CACHES_MOST_MIB=1000000` makes the composite's caches as they were made before a big
+    // canvas went without them (to measure what they cost)
+    if let Some(mib) = std::env::var("CACHES_MOST_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        s.shared.lock().canvas.as_mut().unwrap().set_caches_most(mib << 20);
+    }
+    let rss = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let kb = |key: &str| {
+            status
+                .lines()
+                .find(|l| l.starts_with(key))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        (kb("VmRSS:") >> 10, kb("VmHWM:") >> 10)
+    };
+    // the peak resident size starts again with each step (Linux 4.0 on: writing 5 to clear_refs)
+    let reset_peak = || {
+        let _ = std::fs::write("/proc/self/clear_refs", "5");
+    };
+    let dir = std::env::temp_dir().join(format!("procraft-measure-{}", std::process::id()));
+    let path = dir.to_string_lossy().into_owned();
+    let autosave = |label: &str| {
+        reset_peak();
+        let started = std::time::Instant::now();
+        let saved = s.save_if_idle(path.clone());
+        eprintln!("SAVE\t{label}\t{saved:?}\ttook {:?}", started.elapsed());
+    };
+    let snap = |label: &str| {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        let started = std::time::Instant::now();
+        canvas.render_finished(gpu, &mut st.doc);
+        gpu.flush();
+        let took = started.elapsed();
+        assert_eq!(gpu.errors(), 0, "GPU validation errors after {label}");
+        let report = gpu.device.generate_allocator_report();
+        let (alloc, reserved) = report.as_ref().map_or((0, 0), |r| (r.total_allocated_bytes, r.total_reserved_bytes));
+        let (now, peak) = rss();
+        eprintln!(
+            "MEASURE\t{label}\ttextures={} MiB\tallocated={} MiB\treserved={} MiB\tRSS={now} MiB\tpeakRSS={peak} MiB\trender={took:?}",
+            canvas.texture_bytes() >> 20,
+            alloc >> 20,
+            reserved >> 20
+        );
+        if std::env::var("LIST").is_ok()
+            && let Some(report) = report
+        {
+            let mut all: Vec<_> = report.allocations.iter().map(|a| (a.size, a.name.clone())).collect();
+            all.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (size, name) in all.iter().take(14) {
+                eprintln!("    {:>6} MiB  {name}", size >> 20);
+            }
+        }
+    };
+    snap("blank canvas");
+    // the artwork as the app has it before the photo: saved once, its one layer written
+    s.save(path.clone()).unwrap();
+    snap("blank canvas saved");
+    // a photo: straight RGBA, opaque, with detail so that nothing compresses to nothing
+    let mut rgba = vec![255u8; pw as usize * ph as usize * 4];
+    let mut x = 0x2545_f491u32;
+    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let (u, v) = ((i % pw as usize) as u32, (i / pw as usize) as u32);
+        px[0] = (u / 16) as u8 ^ (x as u8 & 15);
+        px[1] = (v / 12) as u8;
+        px[2] = ((u + v) / 20) as u8 ^ ((x >> 8) as u8 & 15);
+    }
+    let photo = crate::layers::ThumbnailImage { width: pw, height: ph, rgba };
+    let started = std::time::Instant::now();
+    let id = s.insert_image(photo, false);
+    eprintln!("INSERT\t{:?}\tcall took {:?}", id, started.elapsed());
+    snap("photo inserted");
+    autosave("after the photo");
+    snap("photo autosaved");
+    let started = std::time::Instant::now();
+    let b = s.transform_begin();
+    eprintln!("TRANSFORM\t{:?}\tcall took {:?}", b.as_ref().map(|b| b.corners.clone()), started.elapsed());
+    snap("transform begun");
+    s.transform_grab(TransformHandle::Move, 500.0, 500.0);
+    s.transform_drag(560.0, 540.0);
+    s.transform_drag(620.0, 580.0);
+    s.transform_release();
+    snap("transform moved");
+    s.transform_end(true);
+    snap("transform committed");
+    autosave("after the transform");
+    snap("transform autosaved");
+    s.undo();
+    snap("undone");
+    autosave("after the undo");
+    snap("undone autosaved");
+    s.redo();
+    snap("redone");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Manual measurement of how long the frames of a stroke take on a canvas of several layers, the
+/// stroke on a middle one: `CANVAS_SIDE` (6000), `LAYERS` (4), `FRAMES` (60), and
+/// `CACHES_MOST_MIB=1000000` for the composite made around caches as it was before big canvases
+/// went without them. Run with `--ignored --nocapture --test-threads=1`. (A software GPU's times
+/// say how much work each way does, not how fast a phone's is.)
+#[test]
+#[ignore]
+fn stroke_frames_with_and_without_caches() {
+    let env = |name: &str, default: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (side, layers, frames) = (env("CANVAS_SIDE", 6000), env("LAYERS", 4), env("FRAMES", 60));
+    let ram = 7400u64 << 20;
+    procraft_engine::document::set_layer_budget(ram / 2);
+    crate::layers::set_resident_budget(ram / 4);
+    let s = session(side, 1000).expect("this measurement requires a GPU");
+    if let Some(mib) = std::env::var("CACHES_MOST_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        s.shared.lock().canvas.as_mut().unwrap().set_caches_most(mib << 20);
+    }
+    s.set_brush_size(0.05);
+    let render = |s: &CanvasSession| {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        let started = std::time::Instant::now();
+        canvas.render_finished(gpu, &mut st.doc);
+        gpu.flush();
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        (started.elapsed(), canvas.composites_cached())
+    };
+    for i in 0..layers {
+        if i > 0 {
+            s.add_layer();
+        }
+        let y = 400.0 + i as f32 * 300.0;
+        s.stroke_begin(PointerKind::Finger, vec![sample(500.0, y, 0.0)]);
+        s.stroke_add((1..40).map(|k| sample(500.0 + k as f32 * 20.0, y + k as f32, k as f64 * 8.0)).collect());
+        s.stroke_end(vec![]);
+    }
+    let middle = s.layers()[layers as usize / 2].id;
+    assert!(s.select_layer(middle));
+    let (first, cached) = render(&s);
+    eprintln!(
+        "CANVAS\t{side} x {side}, {layers} layers, caches made: {cached}\tfirst render after choosing the layer {first:?}"
+    );
+    let mut times = Vec::new();
+    s.stroke_begin(PointerKind::Finger, vec![sample(600.0, 900.0, 0.0)]);
+    let began = render(&s).0;
+    for f in 0..frames {
+        let x = 600.0 + f as f32 * 12.0;
+        s.stroke_add(
+            (0..4)
+                .map(|k| sample(x + k as f32 * 3.0, 900.0 + (f % 7) as f32 * 4.0, (f * 4 + k) as f64 * 8.0))
+                .collect(),
+        );
+        times.push(render(&s).0);
+    }
+    s.stroke_end(vec![]);
+    let ended = render(&s).0;
+    times.sort();
+    let total: std::time::Duration = times.iter().sum();
+    eprintln!(
+        "FRAMES\tbegin {began:?}\tmedian {:?}\tmean {:?}\tmax {:?}\tend {ended:?}",
+        times[times.len() / 2],
+        total / times.len() as u32,
+        times[times.len() - 1]
+    );
+}
+
 /// A session on a headless GPU with a `window` × `window` "screen", or `None` without a GPU.
 fn session(canvas: u32, window: u32) -> Option<std::sync::Arc<CanvasSession>> {
     let gpu = match Gpu::headless() {
@@ -6519,7 +6886,7 @@ fn stock_images_a_file_names_are_kept_and_named_again() {
     use procraft_engine::textures::grain;
     let s = CanvasSession::new(64, 64);
     let png = crate::project::rgba_png(1, 1, &[255; 4]);
-    let named = |name: &str| Some(StockImage { name: name.to_owned(), inverted: true });
+    let named = |name: &str| Some(StockImage::named(name, true));
     let file = brushfile::write(
         &Brush {
             name: "Stocked".to_owned(),
@@ -14112,15 +14479,18 @@ fn a_vector_layer_keeps_its_data_for_undo_once_and_only_while_the_canvas_keeps_t
     let Some((s, _plugins, dir)) = vector_session(120, "steps") else { return };
     let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
     s.set_brush_size(0.05);
-    for k in 0..110u16 {
-        let y = 5.0 + f32::from(k);
+    // more than the 250 steps the canvas keeps, laid 0.4 apart down the canvas
+    const STROKES: u16 = 260;
+    for k in 0..STROKES {
+        let y = 5.0 + f32::from(k) * 0.4;
         stroke_across(&s, y, 10.0, 110.0);
     }
+    let strokes = usize::from(STROKES);
     {
         let st = s.shared.lock();
         let canvas = st.canvas.as_ref().unwrap();
         let steps = st.layer_steps.len();
-        assert!(steps < 110, "{steps} kept");
+        assert!(steps < strokes, "{steps} kept");
         assert!(st.layer_steps.iter().all(|step| canvas.keeps_step(step.made())));
         // far less than a copy of the data for each
         let whole = st.doc.layer(procraft_engine::document::LayerId(vector)).unwrap().plugin.as_ref().unwrap();
@@ -14129,11 +14499,11 @@ fn a_vector_layer_keeps_its_data_for_undo_once_and_only_while_the_canvas_keeps_t
         eprintln!("{steps} steps hold {held} bytes of a layer's data of {whole}");
         assert!(held * 4 < steps * whole, "{held} bytes for {steps} versions of {whole}");
     }
-    assert_eq!(vector_items(&s, vector).len(), 110);
+    assert_eq!(vector_items(&s, vector).len(), strokes);
     s.undo();
-    assert_eq!(vector_items(&s, vector).len(), 109);
+    assert_eq!(vector_items(&s, vector).len(), strokes - 1);
     s.redo();
-    assert_eq!(vector_items(&s, vector).len(), 110);
+    assert_eq!(vector_items(&s, vector).len(), strokes);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -14355,4 +14725,963 @@ fn a_long_session_keeps_the_app_s_thread_quick() {
     let (first, last) = (blocks.first().copied().unwrap_or(0.0), blocks.last().copied().unwrap_or(0.0));
     assert!(last <= first * 4.0 + 2.0, "the app's thread's calls grew slower: 99% {first:.3} ms, then {last:.3} ms");
     assert!(most < crate::held::LONG_WAIT.as_secs_f64() * 1000.0, "a call on the app's thread took {most:.0} ms");
+}
+
+/// A Procreate set, "Fixture", of four brushes in this order: a plain one, one of zero spacing, one
+/// that names a grain picture the file doesn't hold (Procreate ships it), and a combined one (a
+/// second brush drawn with it).
+fn procreate_fixture_set() -> Vec<u8> {
+    use procraft_engine::brush::{Brush, StockImage, StockImages};
+    use procraft_engine::brushfile::{self, Pictures};
+
+    fn pictures_of<'a>(brush: &Brush, shape: &'a [u8]) -> Pictures<'a> {
+        Pictures {
+            shape_png: shape,
+            grain_png: None,
+            metallic_png: None,
+            roughness_png: None,
+            thumbnail_png: b"thumb",
+            author_png: None,
+            signature_png: None,
+            secondary: brush.secondary.as_ref().map(|second| Box::new(pictures_of(second, shape))),
+        }
+    }
+    let named = |name: &str| Brush { name: name.into(), ..Brush::round_pen() };
+    let mut combined = named("Combined");
+    combined.secondary = Some(Box::new(named("Combined second")));
+    let stock = StockImages { grain: Some(StockImage::named("Raw-Canvas.jpg", false)), ..Default::default() };
+    let brushes =
+        [named("Plain"), Brush { spacing: 0.0, ..named("Zero spacing") }, Brush { stock, ..named("Grainy") }, combined];
+    let shape = crate::brush_files::sized_gray_png(32, 32, &[200; 32 * 32]);
+    let list: Vec<(&Brush, &str, Pictures<'_>)> = brushes.iter().map(|b| (b, "", pictures_of(b, &shape))).collect();
+    brushfile::write_set("Fixture", &list, |i| format!("BRUSH-{i}"))
+}
+
+/// One stroke along the row `y` from `x0` to `x0 + 190`: the same samples each time, the pressure
+/// rising and falling, as a pen's.
+fn stroke_along(s: &CanvasSession, x0: f32, y: f32) {
+    let at = |i: usize| {
+        let t = i as f32 / 24.0;
+        let mut p = sample(x0 + t * 190.0, y, i as f64 * 8.0);
+        p.pressure = (std::f32::consts::PI * t).sin().max(0.2);
+        p
+    };
+    s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+    s.stroke_add((1..24).map(at).collect());
+    s.stroke_end(vec![at(24)]);
+}
+
+/// The pixels of the current layer.
+fn current_layer(s: &CanvasSession) -> Vec<u8> {
+    let id = s.shared.lock().doc.current().0;
+    s.copy_layer_contents(id).expect("the layer's pixels").rgba
+}
+
+/// How many of a layer's pixels are not the first one's (the paper's).
+fn ink_pixels(rgba: &[u8]) -> usize {
+    let paper = &rgba[..4];
+    rgba.chunks_exact(4).filter(|p| *p != paper).count()
+}
+
+/// The names of the brushes of set `set`, in the order the list shows them.
+fn brush_names(s: &CanvasSession, set: u32) -> Vec<String> {
+    s.brush_library()[set as usize].brushes.iter().map(|b| b.name.clone()).collect()
+}
+
+/// Chooses brush `k` of `set` and lays a stroke with it on the row for `k`, as it would be on
+/// every canvas; returns the layer as it is then, and takes the stroke back (the canvas is as it
+/// was, which is asserted).
+fn paint_one_and_take_it_back(s: &CanvasSession, set: u32, k: u32, before: &[u8]) -> Vec<u8> {
+    assert!(s.select_brush(set, k));
+    s.set_color(0.1 + 0.2 * k as f32, 0.3, 0.6);
+    s.set_brush_size(0.15);
+    stroke_along(s, 30.0, 40.0 + 55.0 * k as f32);
+    let painted = current_layer(s);
+    assert!(ink_pixels(&painted) > ink_pixels(before), "brush {k} left no paint");
+    s.undo();
+    assert_eq!(current_layer(s), before, "brush {k}'s stroke was not taken back whole");
+    painted
+}
+
+/// What a person does with an imported Procreate set, as one run on a session (a FIXTURE set, built
+/// here, not the real one: it has a plain brush, one of zero spacing, one that names a grain
+/// picture the file doesn't hold, and a combined one): bring it in; choose its brushes again and
+/// again in no fixed order, painting a stroke with each; undo and redo strokes; edit a brush in the
+/// studio, keep it, and reset it; keep the library and read it into another session.
+///
+/// It checks that every brush leaves paint; that each draws, pixel for pixel, as it did the first
+/// time however often and in whatever order the brushes are chosen (nothing a brush did is left
+/// behind for the next); that what the canvas holds doesn't grow with the number of switches; that
+/// undone strokes leave the canvas as it was and redone ones as they were; that an edit changes
+/// the drawing and a reset gives the first drawing back (the reset copy is a copy of its own, not
+/// the brush); and that the library kept and read again draws the same strokes. On a software
+/// renderer and a small canvas: the 10000 x 10000 case, in its sizes and not its times, is the
+/// manual test below.
+#[test]
+fn an_imported_set_is_chosen_painted_with_edited_reset_kept_read_again_undone_and_redone() {
+    let Some(s) = session(256, 256) else { return };
+    let begun = std::time::Instant::now();
+    let set = s.import_any_brushes(procreate_fixture_set(), Some("Fixture.brushset".into()), 0).expect("it comes in");
+    eprintln!("import: {:?}", begun.elapsed());
+    let four = ["Plain", "Zero spacing", "Grainy", "Combined"];
+    assert_eq!(brush_names(&s, set), four);
+    let blank = current_layer(&s);
+
+    // each brush's first stroke, on the blank paper
+    let first: Vec<Vec<u8>> = (0..4).map(|k| paint_one_and_take_it_back(&s, set, k, &blank)).collect();
+    for (k, a) in first.iter().enumerate() {
+        for (j, b) in first.iter().enumerate().skip(k + 1) {
+            // they lie on rows of their own, so they differ whatever the brush
+            assert_ne!(a, b, "{} and {} left the same layer", four[k], four[j]);
+        }
+    }
+
+    // chosen again and again, in orders that put each after each: every brush draws as it did
+    let mut held = Vec::new();
+    for round in 0..3_usize {
+        for i in 0..8_usize {
+            let k = [0, 3, 1, 2, 3, 0, 2, 1][(i + round) % 8];
+            let again = paint_one_and_take_it_back(&s, set, k, &blank);
+            assert_eq!(again, first[k as usize], "round {round}: {} draws other than the first time", four[k as usize]);
+        }
+        held.push(canvas_textures(&s));
+    }
+    eprintln!("what the canvas holds at the end of each round: {held:?} bytes");
+    assert!(held[2] <= held[1] && held[1] <= held[0], "what the canvas holds grew with the switching: {held:?}");
+
+    // four strokes with four brushes, taken back one by one and made again one by one
+    let mut states = vec![blank.clone()];
+    for k in 0..4_u32 {
+        assert!(s.select_brush(set, k));
+        s.set_color(0.1 + 0.2 * k as f32, 0.3, 0.6);
+        s.set_brush_size(0.15);
+        stroke_along(&s, 30.0, 40.0 + 55.0 * k as f32);
+        states.push(current_layer(&s));
+    }
+    for i in (0..4).rev() {
+        s.undo();
+        assert_eq!(current_layer(&s), states[i], "undone to after {i} strokes");
+    }
+    for (i, state) in states.iter().enumerate().skip(1) {
+        s.redo();
+        assert_eq!(current_layer(&s), *state, "redone to after {i} strokes");
+    }
+    for _ in 0..4 {
+        s.undo();
+    }
+    assert_eq!(current_layer(&s), blank);
+
+    // edited in the studio: a very wide spacing draws other than the brush did; Cancel leaves it
+    assert!(s.select_brush(set, 0));
+    s.studio_begin();
+    s.set_studio_setting("spacing".into(), 0.9);
+    s.studio_end(false);
+    assert_eq!(paint_one_and_take_it_back(&s, set, 0, &blank), first[0], "a cancelled edit changed the brush");
+    s.studio_begin();
+    s.set_studio_setting("spacing".into(), 0.9);
+    s.studio_end(true);
+    let edited = paint_one_and_take_it_back(&s, set, 0, &blank);
+    assert_ne!(edited, first[0], "the edit changed nothing that is drawn");
+    // reset: back to the brush as it came in (its reset copy was made when the studio first opened)
+    s.studio_begin();
+    s.studio_reset();
+    s.studio_end(true);
+    assert_eq!(paint_one_and_take_it_back(&s, set, 0, &blank), first[0], "a reset brush draws other than it came");
+    assert_ne!(edited, first[0], "the reset copy is the brush itself: an edit moved it too");
+
+    // kept and read into another session: the same four brushes, drawing the same
+    let json = s.saved_brush_library();
+    let Some(t) = session(256, 256) else { return };
+    assert!(t.load_brush_library(json), "the kept library reads");
+    assert_eq!(brush_names(&t, set), four);
+    let blank_t = current_layer(&t);
+    assert_eq!(blank_t, blank);
+    for k in 0..4_u32 {
+        assert_eq!(
+            paint_one_and_take_it_back(&t, set, k, &blank_t),
+            first[k as usize],
+            "{} draws other than it did once the library was kept and read again",
+            four[k as usize]
+        );
+    }
+    {
+        let (a, b) = (s.shared.lock(), t.shared.lock());
+        assert_eq!(a.gpu.as_ref().map(procraft_gpu::Gpu::errors), Some(0));
+        assert_eq!(b.gpu.as_ref().map(procraft_gpu::Gpu::errors), Some(0));
+    }
+}
+
+/// Manual measurement of the same run on a canvas as large as the app allows: how big a canvas
+/// `CANVAS_SIDE` (10000) holds after each round of choosing the fixture set's brushes again and
+/// again (`ROUNDS`, 3), as the GPU's allocator counts it, and how long each step took (on a
+/// software renderer: those say how much work there is, not how fast a phone does it). Run with
+/// `--ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn an_imported_set_chosen_again_and_again_on_the_largest_canvas_holds_what_it_held() {
+    use std::time::Instant;
+    let side: u32 = std::env::var("CANVAS_SIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+    let rounds: usize = std::env::var("ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let s = session(side, side).expect("this measurement requires a GPU");
+    let begun = Instant::now();
+    let set = s.import_any_brushes(procreate_fixture_set(), Some("Fixture.brushset".into()), 0).expect("it comes in");
+    eprintln!("MEASURE import {:?}", begun.elapsed());
+    let mid = side as f32 / 2.0;
+    let mut held = Vec::new();
+    for round in 0..rounds {
+        for k in [0_u32, 3, 1, 2, 3, 0, 2, 1] {
+            let at = Instant::now();
+            assert!(s.select_brush(set, k));
+            let chosen = at.elapsed();
+            s.set_color(0.1 + 0.2 * k as f32, 0.3, 0.6);
+            s.set_brush_size(0.05);
+            let at = Instant::now();
+            stroke_along(&s, mid - 95.0, mid - 100.0 + 55.0 * k as f32);
+            let drawn = canvas_textures(&s);
+            eprintln!(
+                "MEASURE round {round} brush {k}: chosen {chosen:?}, stroke committed and drawn {:?}, canvas holds {drawn}",
+                at.elapsed()
+            );
+            let painted = {
+                let mut guard = s.shared.lock();
+                let st = &mut *guard;
+                let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+                let part = procraft_engine::geom::IRect {
+                    x0: (mid - 120.0) as i32,
+                    y0: (mid - 140.0) as i32,
+                    x1: (mid + 120.0) as i32,
+                    y1: (mid + 140.0) as i32,
+                };
+                let pixels = canvas.read_layer_part(gpu, st.doc.current(), part).unwrap();
+                pixels.chunks_exact(4).filter(|p| p[3] > 0 && p[..3] != [255, 255, 255]).count()
+            };
+            assert!(painted > 0, "brush {k} (round {round}) left no paint");
+            s.undo();
+        }
+        held.push(canvas_textures(&s));
+        eprintln!(
+            "MEASURE round {round} done: canvas holds {} bytes; the GPU's allocator {:?}",
+            held[round],
+            gpu_held(&s)
+        );
+    }
+    assert!(held.windows(2).all(|w| w[1] <= w[0]), "what the canvas holds grew with the switching: {held:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Probes behind the brush-latency, Oil Pastel, Smudge and torn-paper reports. They measure and
+// print rather than assert; run them with
+//   cargo test -p procraft-core --lib -- --ignored --nocapture --test-threads=1 probe_
+// A yes-or-no result prints as `CHECK <what>: PASS|FAIL`, so that one run shows them all, and
+// `PROCRAFT_PROBE_OUT=<dir>` also writes the pictures there as PNGs.
+
+/// The composite as the screen would show it.
+fn probe_composite(s: &CanvasSession) -> Vec<u8> {
+    let mut guard = s.shared.lock();
+    let st = &mut *guard;
+    let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+    canvas.render(gpu, &mut st.doc, None);
+    assert_eq!(gpu.errors(), 0, "GPU validation errors");
+    canvas.read_composite(gpu).unwrap()
+}
+
+/// Makes the library's brush `name` the current tool's; false if there is none by that name.
+fn probe_pick(s: &CanvasSession, name: &str) -> bool {
+    let found = s
+        .brush_library()
+        .iter()
+        .enumerate()
+        .find_map(|(i, set)| set.brushes.iter().position(|b| b.name == name).map(|j| (i as u32, j as u32)));
+    if let Some((set, index)) = found {
+        s.select_brush(set, index);
+    }
+    found.is_some()
+}
+
+/// Writes `rgba` as `<PROCRAFT_PROBE_OUT>/<name>.png`, when that is set.
+fn probe_png(name: &str, width: u32, height: u32, rgba: &[u8]) {
+    if let Ok(dir) = std::env::var("PROCRAFT_PROBE_OUT") {
+        let _ = std::fs::create_dir_all(&dir);
+        let name = name.replace(' ', "_");
+        std::fs::write(format!("{dir}/{name}.png"), crate::project::rgba_png(width, height, rgba)).unwrap();
+    }
+}
+
+/// Prints `CHECK <what>: PASS|FAIL`; returns whether it passed.
+fn probe_check(what: &str, ok: bool) -> bool {
+    eprintln!("CHECK {what}: {}", if ok { "PASS" } else { "FAIL" });
+    ok
+}
+
+/// A sample with a pressure.
+fn pressed(x: f32, y: f32, t: f64, pressure: f32) -> PenSample {
+    PenSample { x, y, pressure, tilt: 0.0, orientation: 0.0, time_ms: t, roll: 0.0 }
+}
+
+/// A stroke along `points` (a point at least every `step` px when that is above 0, 8 ms apart),
+/// given as batches of `batch` samples (all at once when 0): begun with the first sample, lifted
+/// with the last.
+fn probe_stroke(s: &CanvasSession, kind: PointerKind, points: &[(f32, f32)], pressure: f32, step: f32, batch: usize) {
+    let mut path: Vec<(f32, f32)> = vec![points[0]];
+    for w in points.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let n = if step > 0.0 { (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / step).ceil().max(1.0) as usize } else { 1 };
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            path.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+    }
+    let at = |i: usize| pressed(path[i].0, path[i].1, i as f64 * 8.0, pressure);
+    s.stroke_begin(kind, vec![at(0)]);
+    let last = path.len() - 1;
+    if last > 1 {
+        let middle: Vec<PenSample> = (1..last).map(at).collect();
+        if batch == 0 {
+            s.stroke_add(middle);
+        } else {
+            for chunk in middle.chunks(batch) {
+                s.stroke_add(chunk.to_vec());
+            }
+        }
+    }
+    s.stroke_end(if last > 0 { vec![at(last)] } else { vec![] });
+}
+
+/// The strongest repeats in a profile: the (lag, correlation) of its three best peaks.
+fn probe_period(profile: &[f32]) -> Vec<(usize, f32)> {
+    let n = profile.len();
+    if n < 8 {
+        return Vec::new();
+    }
+    let mean = profile.iter().sum::<f32>() / n as f32;
+    let p: Vec<f32> = profile.iter().map(|v| v - mean).collect();
+    let energy: f32 = p.iter().map(|v| v * v).sum();
+    if energy <= 0.0 {
+        return Vec::new();
+    }
+    let corr: Vec<f32> = (0..n / 2)
+        .map(|lag| p[..n - lag].iter().zip(&p[lag..]).map(|(a, b)| a * b).sum::<f32>() / (energy * (n - lag) as f32 / n as f32))
+        .collect();
+    let mut peaks: Vec<(usize, f32)> = (2..corr.len() - 1)
+        .filter(|&l| corr[l] > corr[l - 1] && corr[l] >= corr[l + 1] && corr[l] > 0.0)
+        .map(|l| (l, corr[l]))
+        .collect();
+    peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+    peaks.truncate(3);
+    peaks
+}
+
+/// Brush latency as far as a headless run can tell it: CPU only (the GPU here is a software one,
+/// and nothing reaches a display). Whether a touch that has not moved shows its first stamp, and
+/// what the first input of a stroke and the ones after cost the UI thread.
+#[test]
+#[ignore]
+fn probe_brush_latency_on_the_cpu() {
+    use std::time::Instant;
+    let side: u32 = std::env::var("PROBE_SIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    let Some(s) = session(side, side) else { return };
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let stats = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        match v.len() {
+            0 => String::from("-"),
+            n => format!("median {:.2} / p95 {:.2} / max {:.2}", v[n / 2], v[(n * 95 / 100).min(n - 1)], v[n - 1]),
+        }
+    };
+    let c = side as f32 / 2.0;
+    let painted = |s: &CanvasSession| pixel(s, side / 2, side / 2) != [255, 255, 255, 255];
+    s.set_color(1.0, 0.0, 0.0);
+    // the pipelines are made on the very first stroke of a session: left out
+    probe_pick(&s, "Round Brush");
+    s.set_brush_size(0.15);
+    probe_stroke(&s, PointerKind::Finger, &[(c, c), (c + 40.0, c)], 1.0, 3.0, 2);
+    s.undo();
+    eprintln!("probe latency: canvas {side}x{side}, CPU only (software GPU, no display)");
+    for name in ["Round Brush", "Oil Pastel", "Chalk", "Bristle Brush", "Soft Airbrush"] {
+        if !probe_pick(&s, name) {
+            eprintln!("probe latency: no brush {name}");
+            continue;
+        }
+        s.set_brush_size(0.15);
+        for (kind_name, kind) in [("Finger", PointerKind::Finger), ("Stylus", PointerKind::Stylus)] {
+            // a touch that stays where it landed
+            let t0 = Instant::now();
+            s.stroke_begin(kind, vec![sample(c, c, 0.0)]);
+            let began = ms(t0);
+            let at_down = painted(&s);
+            s.stroke_add(vec![sample(c + 1.0, c, 8.0)]);
+            let after_a_pixel = painted(&s);
+            let t0 = Instant::now();
+            s.stroke_end(vec![]);
+            let lifted = ms(t0);
+            let after_lift = painted(&s);
+            s.undo();
+            // a stroke going on, two samples a batch (a 240 Hz pen, 120 batches a second)
+            let at = |k: usize| {
+                let t = k as f32 / 480.0;
+                sample(c * 0.3 + c * 1.4 * t, c + c * 0.3 * (t * 25.0).sin(), k as f64 * 4.17)
+            };
+            let t0 = Instant::now();
+            s.stroke_begin(kind, vec![at(0)]);
+            let began_moving = ms(t0);
+            let mut adds = Vec::new();
+            for b in 0..240usize {
+                let batch = vec![at(2 * b + 1), at(2 * b + 2)];
+                let t0 = Instant::now();
+                s.stroke_add(batch);
+                adds.push(ms(t0));
+                // the frame the render thread draws between batches (its own time is not counted)
+                s.shared.lock().flush();
+            }
+            let t0 = Instant::now();
+            s.stroke_end(vec![]);
+            let ended = ms(t0);
+            s.undo();
+            eprintln!(
+                "probe latency | {name:<13} {kind_name:<6} | stroke_begin {began:6.2} ms (a touch) {began_moving:6.2} ms (a stroke) \
+                 | a touch kept still shows a stamp: at touch-down={at_down}, after 1 px={after_a_pixel}, after lift={after_lift} \
+                 | stroke_add, first 3: {} | then: {} | stroke_end {lifted:5.2} / {ended:6.2} ms",
+                stats(&adds[..3]),
+                stats(&adds[3..]),
+            );
+            // the probe's own lines for these strokes (made when PROCRAFT_LATENCY_PROBE is set)
+            for line in crate::latency::take_lines() {
+                eprintln!("{line}");
+            }
+        }
+    }
+}
+
+/// A brush with big images of its own (1024 px, the most a brush keeps), as an imported Procreate
+/// brush has: what its first stroke costs the UI thread (the images made ready for the GPU), and
+/// what the second and third do.
+#[test]
+#[ignore]
+fn probe_big_brush_images_on_the_first_stroke() {
+    use crate::studio::SourceKind;
+    use std::time::Instant;
+    let Some(s) = session(2048, 2048) else { return };
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    s.set_color(1.0, 0.0, 0.0);
+    // the pipelines are made on the very first stroke of a session: left out
+    probe_pick(&s, "Round Brush");
+    probe_stroke(&s, PointerKind::Finger, &[(500.0, 500.0), (540.0, 500.0)], 1.0, 3.0, 2);
+    s.undo();
+    let n = 1024usize;
+    let picture = |seed: usize| -> Vec<u8> { (0..n * n).map(|i| (((i % n) * 7 + (i / n) * 13 + seed * 31) % 251) as u8).collect() };
+    let cases: [(&str, Vec<SourceKind>); 3] = [
+        ("own grain 1024 px", vec![SourceKind::Grain]),
+        ("own shape 1024 px", vec![SourceKind::Shape]),
+        ("own shape and grain 1024 px", vec![SourceKind::Shape, SourceKind::Grain]),
+    ];
+    for (label, kinds) in cases {
+        probe_pick(&s, "Chalk");
+        s.studio_begin();
+        let made: Vec<bool> = kinds.into_iter().enumerate().map(|(i, kind)| s.set_studio_source(kind, picture(i + label.len()))).collect();
+        s.studio_end(true);
+        s.set_brush_size(0.2);
+        for take in ["first", "second", "third"] {
+            let t0 = Instant::now();
+            s.stroke_begin(PointerKind::Finger, vec![sample(1000.0, 1000.0, 0.0)]);
+            let began = ms(t0);
+            let t0 = Instant::now();
+            s.stroke_add(vec![sample(1010.0, 1002.0, 8.0), sample(1020.0, 1004.0, 12.0)]);
+            let added = ms(t0);
+            s.stroke_end(vec![]);
+            s.undo();
+            eprintln!("probe big images | {label} (set: {made:?}) | {take} stroke: stroke_begin {began:.2} ms, first stroke_add {added:.2} ms");
+        }
+    }
+}
+
+/// Oil Pastel at the preset's spacing, at 16 % and at 8 % (a copy of the preset): the mark of a
+/// tap, a straight line and a long curve, how far apart the marks repeat along the line, and
+/// whether the same path laid in batches of different sizes comes out the same (a seam where one
+/// batch ends and the next begins would show as pixels that differ).
+#[test]
+#[ignore]
+fn probe_oil_pastel_spacing_and_batch_seams() {
+    // the spacing, in the mark's widths, that the Studio's control (0..1, shown as a percent) sets
+    let raw_of = |unit: f32| 0.0083 + 2.0 * std::f32::consts::SQRT_2 * unit.powf(2.2);
+    const SIDE: u32 = 512;
+    let straight: Vec<(f32, f32)> = vec![(60.0, 256.0), (452.0, 256.0)];
+    let curve: Vec<(f32, f32)> = (0..=170).map(|i| (50.0 + i as f32 * 2.4, 256.0 + 120.0 * (i as f32 * 0.045).sin())).collect();
+    let tap: Vec<(f32, f32)> = vec![(256.0, 256.0)];
+    let run = |slider: Option<f32>, path: &[(f32, f32)], batch: usize| -> Option<Vec<u8>> {
+        let s = session(SIDE, SIDE)?;
+        assert!(probe_pick(&s, "Oil Pastel"));
+        s.set_color(0.1, 0.2, 0.9);
+        s.set_brush_size(0.34);
+        if let Some(slider) = slider {
+            s.studio_begin();
+            s.set_studio_setting("spacing".to_owned(), slider);
+            s.studio_end(true);
+        }
+        let step = if path.len() == 2 { 3.0 } else { 0.0 };
+        probe_stroke(&s, PointerKind::Finger, path, 1.0, step, batch);
+        Some(probe_composite(&s))
+    };
+    for (label, raw) in [("preset as shipped", None), ("slider 16 %", Some(0.16f32)), ("slider 8 %", Some(0.08)), ("slider 30 %", Some(0.30))] {
+        if let Some(s) = session(SIDE, SIDE) {
+            probe_pick(&s, "Oil Pastel");
+            if let Some(slider) = raw {
+                s.studio_begin();
+                s.set_studio_setting("spacing".to_owned(), slider);
+                s.studio_end(true);
+            }
+            let u = s.current_brush_setting("spacing".to_owned());
+            eprintln!("probe oil | spacing {label}: the control reads {:.1} %, a spacing of {:.3} times the mark", u * 100.0, raw_of(u));
+        }
+        for (shape, path) in [("tap", &tap), ("line", &straight), ("curve", &curve)] {
+            let Some(whole) = run(raw, path, 0) else { return };
+            probe_png(&format!("oil_{}_{shape}", label.replace(' ', "").replace('%', "pct")), SIDE, SIDE, &whole);
+            // the ink, as how far each pixel is from the white paper in the red channel
+            let ink = |x: usize, y: usize| 255.0 - f32::from(whole[(y * SIDE as usize + x) * 4]);
+            let (mut n, mut x0, mut x1, mut y0, mut y1, mut total) = (0usize, usize::MAX, 0usize, usize::MAX, 0usize, 0.0f32);
+            for y in 0..SIDE as usize {
+                for x in 0..SIDE as usize {
+                    let v = ink(x, y);
+                    if v > 5.0 {
+                        n += 1;
+                        (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+                        total += v;
+                    }
+                }
+            }
+            if n == 0 {
+                eprintln!("probe oil | {label} | {shape}: nothing drawn");
+                continue;
+            }
+            let mean = total / n as f32;
+            let mut note = String::new();
+            if shape == "line" {
+                // the repeat along the line: the red channel averaged over the rows of its middle
+                let profile: Vec<f32> =
+                    (90..430).map(|x| (250..=262).map(|y| ink(x, y)).sum::<f32>() / 13.0).collect();
+                note = format!(" | repeats along the line (lag px, correlation): {:?}", probe_period(&profile));
+            }
+            eprintln!(
+                "probe oil | {label} | {shape}: {n} px inked, {}x{} px box, mean ink {mean:.1}/255{note}",
+                x1 - x0 + 1,
+                y1 - y0 + 1
+            );
+            // the same path in batches of 1, 2 and 7 samples
+            if shape != "tap" {
+                for batch in [1usize, 2, 7] {
+                    let Some(other) = run(raw, path, batch) else { return };
+                    let differing: Vec<usize> =
+                        (0..whole.len() / 4).filter(|&i| whole[i * 4..i * 4 + 4] != other[i * 4..i * 4 + 4]).collect();
+                    let most = differing
+                        .iter()
+                        .map(|&i| (0..3).map(|k| whole[i * 4 + k].abs_diff(other[i * 4 + k])).max().unwrap_or(0))
+                        .max()
+                        .unwrap_or(0);
+                    let mut columns: Vec<usize> = differing.iter().map(|&i| i % SIDE as usize).collect();
+                    columns.sort_unstable();
+                    columns.dedup();
+                    columns.truncate(8);
+                    probe_check(
+                        &format!("oil {label} {shape}: laid in batches of {batch} it is the same as in one ({} px differ, by {most} at most; first columns {columns:?})", differing.len()),
+                        differing.is_empty(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Smudge ("Borrar") with a colour that must not appear: a band of blue on a transparent layer,
+/// magenta the active colour, dragged across with the Round Brush and the Bristle Brush at the same
+/// size, with a light and a firm press. What comes out is counted by colour, over the paper and
+/// in the layer itself (where a halo of foreign colour at low alpha would show), and Undo must
+/// give the band back exactly.
+#[test]
+#[ignore]
+fn probe_smudge_with_a_colour_that_must_not_appear() {
+    const SIDE: u32 = 320;
+    // 0 paper, 1 blue family, 2 magenta family, 3 anything else
+    let class = |p: &[u8]| -> usize {
+        let (r, g, b) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+        if r >= 254 && g >= 254 && b >= 254 {
+            0
+        } else if b >= r && b >= g && b - r >= 3 {
+            1
+        } else if r >= g + 8 && b >= g + 8 {
+            2
+        } else {
+            3
+        }
+    };
+    for (kind_name, kind) in [("Finger", PointerKind::Finger), ("Stylus", PointerKind::Stylus)] {
+      for brush in ["Round Brush", "Bristle Brush"] {
+        for (force, pressure) in [("light", 0.25f32), ("firm", 1.0)] {
+            let Some(s) = session(SIDE, SIDE) else { return };
+            let paint = s.add_layer();
+            probe_pick(&s, "Round Brush");
+            s.set_color(0.0, 0.2, 0.9);
+            s.set_brush_size(0.2);
+            probe_stroke(&s, PointerKind::Finger, &[(40.0, 160.0), (280.0, 160.0)], 1.0, 3.0, 0);
+            let band = layer_rgba(&s, paint);
+            let seen_before = probe_composite(&s);
+            // the smudge, with another colour active
+            s.set_color(1.0, 0.0, 1.0);
+            s.set_tool(ToolKind::Smudge);
+            if !probe_pick(&s, brush) {
+                eprintln!("probe smudge: no brush {brush}");
+                continue;
+            }
+            s.set_brush_size(0.34);
+            probe_stroke(&s, kind, &[(160.0, 70.0), (160.0, 250.0)], pressure, 3.0, 0);
+            let seen = probe_composite(&s);
+            let layer = layer_rgba(&s, paint);
+            probe_png(&format!("smudge_{kind_name}_{brush}_{force}"), SIDE, SIDE, &seen);
+            // over the paper
+            let mut counts = [0usize; 4];
+            let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0usize, usize::MAX, 0usize);
+            for (i, (a, b)) in seen.chunks_exact(4).zip(seen_before.chunks_exact(4)).enumerate() {
+                counts[class(a)] += 1;
+                if a != b {
+                    let (x, y) = (i % SIDE as usize, i / SIDE as usize);
+                    (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+                }
+            }
+            // in the layer: pixels whose colour is not the blue's, however faint
+            let (mut foreign, mut magenta, mut grown, mut faint_alpha) = (0usize, 0usize, 0usize, 0u8);
+            for (b, a) in band.chunks_exact(4).zip(layer.chunks_exact(4)) {
+                if a[3] == 0 {
+                    continue;
+                }
+                if b[3] == 0 {
+                    grown += 1;
+                }
+                let un = |c: u8| (u32::from(c) * 255 / u32::from(a[3])).min(255) as i32;
+                let (r, g, bl) = (un(a[0]), un(a[1]), un(a[2]));
+                if r.max((g - 51).abs()).max((bl - 230).abs()) > 60 {
+                    foreign += 1;
+                    if r > g + 40 && bl > g + 40 {
+                        magenta += 1;
+                    }
+                    faint_alpha = faint_alpha.max(a[3]);
+                }
+            }
+            eprintln!(
+                "probe smudge | {kind_name:<6} {brush:<13} {force:<5} | changed box x {x0}..{x1} y {y0}..{y1} | over paper: paper {} blue {} magenta {} other {} | layer: {grown} px grown into the transparent, {foreign} of foreign colour ({magenta} magenta, strongest alpha {faint_alpha})",
+                counts[0], counts[1], counts[2], counts[3]
+            );
+            probe_check(&format!("smudge {kind_name} {brush} {force}: the active magenta is not laid as paint"), counts[2] == 0 && magenta == 0);
+            s.undo();
+            probe_check(&format!("smudge {kind_name} {brush} {force}: Undo gives the band back exactly"), layer_rgba(&s, paint) == band);
+        }
+      }
+    }
+}
+
+/// The torn-paper flow: a photo over the paper, a transparent guide over the photo with a frame and
+/// two irregular contours (three regions). Automatic selection inside a region (the guide the current
+/// layer, or the photo the current layer and the guide the Reference), the photo layer made current
+/// with the selection kept, Transform moving only the photo's pixels inside; then the same with the
+/// view zoomed and turned, an Undo, the thresholds at which the flood leaves its region, an opening in
+/// a contour, and a closed border with an opaque centre.
+#[test]
+#[ignore]
+fn probe_torn_paper_selection_and_transform() {
+    use crate::layers::ThumbnailImage;
+    use crate::selection::SelectionJoin;
+    use crate::transform::TransformHandle;
+    use procraft_engine::geom::Vec2;
+    const SIDE: u32 = 256;
+    let frame: [(f32, f32); 5] = [(12.0, 12.0), (244.0, 12.0), (244.0, 244.0), (12.0, 244.0), (12.0, 12.0)];
+    let upper: [(f32, f32); 6] = [(12.0, 84.0), (52.0, 98.0), (96.0, 72.0), (140.0, 104.0), (186.0, 80.0), (244.0, 92.0)];
+    let lower: [(f32, f32); 5] = [(12.0, 176.0), (60.0, 152.0), (110.0, 188.0), (170.0, 158.0), (244.0, 178.0)];
+    // (top, middle, bottom) and the paper outside the frame
+    let (top, middle, bottom) = ((128.0f32, 40.0f32), (128.0f32, 130.0f32), (128.0f32, 215.0f32));
+    let outside = [(4.0f32, 4.0f32), (250.0, 250.0)];
+    // a photo whose every pixel has a colour of its own, so that a moved piece can be followed
+    let mut photo_rgba = vec![255u8; (SIDE * SIDE * 4) as usize];
+    for (i, px) in photo_rgba.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
+        px[0] = x as u8;
+        px[1] = y as u8;
+        px[2] = ((x * 7 + y * 13) % 251) as u8;
+    }
+    // the photo over the paper, the guide over the photo (the current layer)
+    let build = |gap: bool| -> Option<(std::sync::Arc<CanvasSession>, u64, u64)> {
+        let s = session(SIDE, SIDE)?;
+        let photo = s.insert_image(ThumbnailImage { width: SIDE, height: SIDE, rgba: photo_rgba.clone() }, false)?;
+        let guide = s.add_layer();
+        s.set_color(0.0, 0.0, 0.0);
+        probe_pick(&s, "Round Brush");
+        s.set_brush_size(0.05);
+        let draw = |points: &[(f32, f32)]| probe_stroke(&s, PointerKind::Finger, points, 1.0, 3.0, 0);
+        draw(&frame);
+        if gap {
+            // the upper contour lifted for a stretch of about 22 px
+            draw(&[upper[0], upper[1], (107.0, 80.0)]);
+            draw(&[(124.6, 92.8), upper[3], upper[4], upper[5]]);
+        } else {
+            draw(&upper);
+        }
+        draw(&lower);
+        Some((s, photo, guide))
+    };
+    let selected_at = |s: &CanvasSession, p: (f32, f32)| -> bool {
+        s.shared
+            .lock()
+            .selection
+            .as_ref()
+            .is_some_and(|m| m.data.get(p.1 as usize * m.width as usize + p.0 as usize).is_some_and(|&v| v > 127))
+    };
+    let selected_count =
+        |s: &CanvasSession| -> usize { s.shared.lock().selection.as_ref().map_or(0, |m| m.data.iter().filter(|&&v| v > 127).count()) };
+    let mask_of = |s: &CanvasSession| -> Vec<u8> { s.shared.lock().selection.as_ref().map(|m| m.data.clone()).unwrap_or_default() };
+    // what a move by `d` canvas pixels did to the photo, pixel by pixel
+    let verify = |label: &str, before: &[u8], after: &[u8], mask: &[u8], d: (i32, i32)| {
+        let side = SIDE as i32;
+        let idx = |x: i32, y: i32| ((y * side + x) * 4) as usize;
+        let inside = |x: i32, y: i32| x >= 0 && y >= 0 && x < side && y < side;
+        let strength = |x: i32, y: i32| if inside(x, y) { mask[(y * side + x) as usize] } else { 0 };
+        let (mut moved_bad, mut moved_n, mut gap_bad, mut gap_n, mut rest_bad, mut rest_n) = (0, 0, 0, 0, 0, 0);
+        for y in 0..side {
+            for x in 0..side {
+                let i = idx(x, y);
+                if strength(x - d.0, y - d.1) == 255 {
+                    moved_n += 1;
+                    let j = idx(x - d.0, y - d.1);
+                    if after[i..i + 4] != before[j..j + 4] {
+                        moved_bad += 1;
+                    }
+                } else if strength(x, y) == 255 {
+                    gap_n += 1;
+                    if after[i + 3] != 0 {
+                        gap_bad += 1;
+                    }
+                } else if strength(x, y) == 0 && strength(x - d.0, y - d.1) == 0 {
+                    rest_n += 1;
+                    if after[i..i + 4] != before[i..i + 4] {
+                        rest_bad += 1;
+                    }
+                }
+            }
+        }
+        probe_check(&format!("{label}: each pixel of the region arrives {d:?} away ({moved_bad} of {moved_n} wrong)"), moved_n > 0 && moved_bad == 0);
+        probe_check(&format!("{label}: where the piece was the photo is empty ({gap_bad} of {gap_n} are not)"), gap_n > 0 && gap_bad == 0);
+        probe_check(&format!("{label}: the rest of the photo is untouched ({rest_bad} of {rest_n} changed)"), rest_bad == 0);
+    };
+    // 1 and 2: the flow as described, at the view as it is
+    for (label, with_reference) in [("flow 1 (guide current, no reference)", false), ("flow 2 (photo current, guide as Reference)", true)] {
+        let Some((s, photo, guide)) = build(false) else { return };
+        let g = layer_rgba(&s, guide);
+        let rows: Vec<u32> = (0..SIDE).filter(|&y| alpha_in(&g, SIDE, 128, y) > 127).collect();
+        eprintln!("probe torn | {label} | the guide's inked rows at x = 128: {rows:?}");
+        let before = layer_rgba(&s, photo);
+        probe_check(&format!("{label}: the photo layer holds the photo as inserted"), before == photo_rgba);
+        if with_reference {
+            probe_check(&format!("{label}: the guide is made the Reference"), s.select_layer(photo) && s.set_layer_reference(guide, true));
+        }
+        s.select_by_colour(middle.0, middle.1, 0.3, SelectionJoin::Add, false);
+        probe_check(&format!("{label}: one tap selects the middle region"), selected_at(&s, middle));
+        probe_check(&format!("{label}: ... and not the top or the bottom one"), !selected_at(&s, top) && !selected_at(&s, bottom));
+        probe_check(&format!("{label}: ... nor the paper outside the frame"), !selected_at(&s, outside[0]) && !selected_at(&s, outside[1]));
+        eprintln!("probe torn | {label}: {} px selected", selected_count(&s));
+        if !with_reference {
+            probe_check(&format!("{label}: making the photo layer current keeps the selection"), s.select_layer(photo) && s.has_selection());
+        }
+        let mask = mask_of(&s);
+        let d = (30i32, 0i32);
+        let b = s.transform_begin();
+        probe_check(&format!("{label}: Transform opens on the selection"), b.is_some());
+        eprintln!("probe torn | {label}: box {b:?}");
+        s.transform_grab(TransformHandle::Move, middle.0, middle.1);
+        s.transform_drag(middle.0 + d.0 as f32, middle.1 + d.1 as f32);
+        s.transform_release();
+        s.transform_end(true);
+        let after = layer_rgba(&s, photo);
+        verify(label, &before, &after, &mask, d);
+        probe_check(&format!("{label}: the guide keeps its pixels"), layer_rgba(&s, guide) == g);
+        // a pixel the piece left, seen through to the paper below
+        let row = 130 * SIDE as i32;
+        let left = (0..SIDE as i32).find(|&x| mask[(row + x) as usize] == 255 && (x - d.0 < 0 || mask[(row + x - d.0) as usize] != 255));
+        if let Some(x) = left {
+            let c = probe_composite(&s);
+            let i = ((130 * SIDE + x as u32) * 4) as usize;
+            probe_check(&format!("{label}: the gap shows the layer below (paper) at x = {x}: {:?}", &c[i..i + 4]), c[i..i + 4] == [255, 255, 255, 255]);
+        }
+        probe_png(&format!("torn_{}", if with_reference { "flow2" } else { "flow1" }), SIDE, SIDE, &probe_composite(&s));
+        s.undo();
+        probe_check(&format!("{label}: one Undo puts the photo back as it was"), layer_rgba(&s, photo) == before);
+        probe_check(&format!("{label}: ... and the selection where it was"), mask_of(&s) == mask);
+        s.redo();
+        probe_check(&format!("{label}: one Redo moves it again"), layer_rgba(&s, photo) == after);
+        probe_check(&format!("{label}: ... and the selection with it"), mask_of(&s) != mask);
+    }
+    // 3: the view zoomed and turned
+    {
+        let Some((s, photo, guide)) = build(false) else { return };
+        let g = layer_rgba(&s, guide);
+        let before = layer_rgba(&s, photo);
+        s.resize_window(512, 512);
+        let view = View::centred(Vec2::new(128.0, 128.0), 1.7, 0.6, (512, 512)).unwrap();
+        s.shared.lock().view = Some(view);
+        let win = |p: (f32, f32)| {
+            let v = view.to_screen().apply(Vec2::new(p.0, p.1));
+            (v.x, v.y)
+        };
+        let label = "flow 3 (zoomed 1.7 and turned 0.6 rad)";
+        let tap = win(middle);
+        s.select_by_colour(tap.0, tap.1, 0.3, SelectionJoin::Add, false);
+        probe_check(&format!("{label}: one tap selects the middle region"), selected_at(&s, middle));
+        probe_check(&format!("{label}: ... and not the top or the bottom one"), !selected_at(&s, top) && !selected_at(&s, bottom));
+        probe_check(&format!("{label}: making the photo layer current keeps the selection"), s.select_layer(photo) && s.has_selection());
+        let mask = mask_of(&s);
+        let d = (30i32, 0i32);
+        let (from, to) = (win(middle), win((middle.0 + d.0 as f32, middle.1 + d.1 as f32)));
+        probe_check(&format!("{label}: Transform opens on the selection"), s.transform_begin().is_some());
+        s.transform_grab(TransformHandle::Move, from.0, from.1);
+        s.transform_drag(to.0, to.1);
+        s.transform_release();
+        s.transform_end(true);
+        let after = layer_rgba(&s, photo);
+        verify(label, &before, &after, &mask, d);
+        probe_check(&format!("{label}: the guide keeps its pixels"), layer_rgba(&s, guide) == g);
+        s.undo();
+        probe_check(&format!("{label}: one Undo puts the photo back as it was"), layer_rgba(&s, photo) == before);
+        probe_check(&format!("{label}: ... and the selection where it was"), mask_of(&s) == mask);
+    }
+    // 4: the thresholds at which the flood leaves its region
+    for (label, with_reference) in [("guide current", false), ("photo current, guide as Reference", true)] {
+        let Some((s, photo, guide)) = build(false) else { return };
+        if with_reference {
+            s.select_layer(photo);
+            s.set_layer_reference(guide, true);
+        }
+        for threshold in [0.02f32, 0.05, 0.1, 0.2, 0.3, 0.32, 0.34, 0.35, 0.36, 0.37, 0.38, 0.4, 0.5, 0.7, 0.9, 1.0] {
+            s.select_none();
+            s.select_by_colour(middle.0, middle.1, threshold, SelectionJoin::Add, false);
+            let leaked = [top, bottom, outside[0], outside[1]].iter().filter(|p| selected_at(&s, **p)).count();
+            eprintln!(
+                "probe torn | threshold {threshold:.2} ({label}): {} px selected, {leaked} of 4 other places reached",
+                selected_count(&s)
+            );
+        }
+    }
+    // 5: an opening in a contour
+    {
+        let Some((s, _, _)) = build(true) else { return };
+        s.select_by_colour(middle.0, middle.1, 0.3, SelectionJoin::Add, false);
+        probe_check(
+            &format!("an opening of about 16 px in a contour lets the flood into the top region ({} px selected)", selected_count(&s)),
+            selected_at(&s, top),
+        );
+    }
+    // 7: Liquify, Push, on the guide: it moves where pushed, the photo does not, one Undo gives it back
+    {
+        use crate::adjust::{LiquifyBrush, LiquifyKind};
+        let Some((s, photo, guide)) = build(false) else { return };
+        let (g, p) = (layer_rgba(&s, guide), layer_rgba(&s, photo));
+        probe_check("liquify: begins on the guide layer", s.select_layer(guide) && s.liquify_begin());
+        let brush = LiquifyBrush { kind: LiquifyKind::Push, size: 0.15, pressure: 1.0, distortion: 0.0 };
+        s.liquify_stroke((0..=20).flat_map(|i| [60.0, 86.0 + i as f32, 1.0, 8.0]).collect(), true, false, brush);
+        s.adjust_end(true);
+        let pushed = layer_rgba(&s, guide);
+        probe_check("liquify: Push moved the guide's pixels", pushed != g);
+        probe_check("liquify: ... and left the photo as it was", layer_rgba(&s, photo) == p);
+        s.undo();
+        probe_check("liquify: one Undo gives the guide back exactly", layer_rgba(&s, guide) == g);
+    }
+    // 8: the guide as the tutorial draws it: thick, pale, rough strokes that cross to close two blocks
+    {
+        let Some(s) = session(SIDE, SIDE) else { return };
+        s.insert_image(crate::layers::ThumbnailImage { width: SIDE, height: SIDE, rgba: photo_rgba.clone() }, false);
+        let guide = s.add_layer();
+        s.set_color(0.68, 0.68, 0.85);
+        probe_pick(&s, "Round Brush");
+        s.set_brush_size(0.3);
+        let draw = |points: &[(f32, f32)]| probe_stroke(&s, PointerKind::Finger, points, 1.0, 3.0, 0);
+        draw(&[(30.0, 60.0), (120.0, 52.0), (226.0, 50.0)]);
+        draw(&[(232.0, 40.0), (226.0, 130.0), (220.0, 214.0)]);
+        draw(&[(228.0, 222.0), (130.0, 212.0), (36.0, 206.0)]);
+        draw(&[(30.0, 214.0), (38.0, 130.0), (44.0, 46.0)]);
+        draw(&[(46.0, 56.0), (130.0, 130.0), (216.0, 206.0)]);
+        let g = layer_rgba(&s, guide);
+        let rows: Vec<u32> = (0..SIDE).filter(|&y| alpha_in(&g, SIDE, 128, y) > 127).collect();
+        eprintln!("probe torn | thick pale guide: inked rows at x = 128: {} .. {} ({} rows in all)", rows.first().copied().unwrap_or(0), rows.last().copied().unwrap_or(0), rows.len());
+        let (upper_right, lower_left) = ((170.0f32, 90.0f32), (80.0f32, 180.0f32));
+        for threshold in [0.05f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0] {
+            s.select_none();
+            s.select_by_colour(upper_right.0, upper_right.1, threshold, SelectionJoin::Add, false);
+            let leaked = [lower_left, outside[0], outside[1]].iter().filter(|p| selected_at(&s, **p)).count();
+            eprintln!(
+                "probe torn | thick pale guide, threshold {threshold:.2}: {} px selected, {leaked} of 3 other places reached",
+                selected_count(&s)
+            );
+        }
+    }
+    // 6: a closed border with an opaque centre
+    {
+        let Some(s) = session(SIDE, SIDE) else { return };
+        let layer = s.add_layer();
+        s.set_color(1.0, 1.0, 1.0);
+        s.select_shape(false, 60.0, 60.0, 196.0, 196.0, SelectionJoin::Add);
+        s.fill_layer(layer);
+        s.select_none();
+        s.set_color(0.0, 0.0, 0.0);
+        probe_pick(&s, "Round Brush");
+        s.set_brush_size(0.05);
+        probe_stroke(&s, PointerKind::Finger, &[(60.0, 60.0), (196.0, 60.0), (196.0, 196.0), (60.0, 196.0), (60.0, 60.0)], 1.0, 3.0, 0);
+        for threshold in [0.05f32, 0.1, 0.2, 0.3, 0.5, 0.7, 0.9, 1.0] {
+            s.select_none();
+            s.select_by_colour(128.0, 128.0, threshold, SelectionJoin::Add, false);
+            eprintln!(
+                "probe torn | opaque centre, black border, threshold {threshold:.2}: {} px selected, the paper outside reached: {}",
+                selected_count(&s),
+                selected_at(&s, (20.0, 20.0))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_transform_with_a_selection_is_one_undo_step_for_the_pixels_and_the_selection() {
+    use crate::selection::SelectionJoin;
+    use crate::transform::TransformHandle;
+    let Some(s) = session(100, 100) else { return };
+    s.set_brush_size(0.4);
+    s.stroke_begin(PointerKind::Finger, vec![sample(20.0, 50.0, 0.0)]);
+    s.stroke_add((1..30).map(|i| sample(20.0 + i as f32 * 2.0, 50.0, i as f64 * 8.0)).collect());
+    s.stroke_end(vec![sample(80.0, 50.0, 250.0)]);
+    let layer = s.layers().iter().find(|l| l.current).map(|l| l.id).unwrap();
+    let selection = |s: &CanvasSession| s.shared.lock().selection.as_ref().map(|m| m.data.clone());
+    s.select_shape(false, 0.0, 0.0, 50.0, 100.0, SelectionJoin::Add);
+    let (pixels_before, selection_before) = (layer_rgba(&s, layer), selection(&s));
+    assert!(selection_before.is_some());
+    s.transform_begin().unwrap();
+    s.transform_grab(TransformHandle::Move, 30.0, 50.0);
+    s.transform_drag(30.0, 80.0);
+    s.transform_release();
+    s.transform_end(true);
+    let (pixels_after, selection_after) = (layer_rgba(&s, layer), selection(&s));
+    assert_ne!(pixels_after, pixels_before, "the pixels moved");
+    assert_ne!(selection_after, selection_before, "and the selection with them");
+    // one Undo gives back both, and the Undo's name is the transform's
+    assert!(s.undo().is_some_and(|name| name.contains("transform")));
+    assert!(layer_rgba(&s, layer) == pixels_before, "the pixels back");
+    assert_eq!(selection(&s), selection_before, "the selection back");
+    // one Redo moves both again
+    s.redo();
+    assert!(layer_rgba(&s, layer) == pixels_after, "the pixels moved again");
+    assert_eq!(selection(&s), selection_after, "the selection with them");
+    // and the next Undo takes back the transform and the next the selection drawn before it: the
+    // joined step didn't take another with it
+    s.undo();
+    assert!(s.has_selection(), "the selection drawn before the transform is still there");
+    assert!(layer_rgba(&s, layer) == pixels_before);
+    s.undo();
+    assert!(!s.has_selection(), "now the selection's own step is undone");
+    assert!(layer_rgba(&s, layer) == pixels_before, "the stroke under it is kept");
+    // a stroke made after the redo of the pair isn't joined to anything
+    s.redo();
+    s.redo();
+    assert!(layer_rgba(&s, layer) == pixels_after);
+    assert_eq!(selection(&s), selection_after);
 }

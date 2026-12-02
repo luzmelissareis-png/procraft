@@ -131,6 +131,7 @@ struct SmudgeStamp {
     // pixel `pass_origin` on); 0: from the layer as it is
     passed: u32,
     pass_origin: vec2<i32>,
+    second_origin: vec2<i32>,
 }
 
 // a pass of wet paint's stamps: middle, radius and turn; roundness, pull, mixture and final
@@ -611,7 +612,11 @@ fn cs_synthesize(@builtin(global_invocation_id) id: vec3<u32>) {
     // stroke's own colour (none for any other dual mode)
     var toward = 0.0;
     if (st.dual != 0u) {
-        var b = textureLoad(second_tex, p, 0).a;
+        let q = p - st.second_origin;
+        var b = 0.0;
+        if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(textureDimensions(second_tex)))) {
+            b = textureLoad(second_tex, q, 0).a;
+        }
         if (st.dual_threshold >= 0.0) {
             b = select(0.0, 1.0, b > st.dual_threshold);
         }

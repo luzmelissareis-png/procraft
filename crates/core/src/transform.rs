@@ -640,11 +640,20 @@ impl CanvasSession {
                 },
                 _ => None,
             };
+            // (the undo steps made so far, to tell below that the pixels' own was one of them)
+            let made = st.canvas.as_ref().map_or(0, |c| c.steps_made());
             st.end_transform(commit);
             st.flush();
+            let pixels_stepped = st.canvas.as_ref().is_some_and(|c| c.steps_made() == made + 1);
             if let Some(moved) = moved {
                 let before = st.selection.replace(moved);
                 st.record_selection(before, "move");
+                // one Undo (and one Redo) for the two: the selection goes back with the pixels it
+                // moved, not as a step of its own that leaves them where they are
+                let steps = st.canvas.as_ref().map_or(0, |c| c.steps_made());
+                if pixels_stepped && steps == made + 2 {
+                    st.joined_steps.insert(steps);
+                }
             }
             st.revision += 1;
             st.scene_back_from_tool();

@@ -622,6 +622,56 @@ pub struct Brush {
     pub secondary: Option<Box<Brush>>,
     /// What a brush engine outside the app keeps of it, if one made it (see [`OutsideBrush`]).
     pub engine: Option<OutsideBrush>,
+    /// Settings its file holds that this app has no control for, as the file had them (see
+    /// [`Carried`]): they change nothing about how the brush draws here, and go out again with it.
+    pub carried: Vec<(String, Carried)>,
+}
+
+/// A setting of a brush file that no control here is for, kept as the file had it so that the brush,
+/// written out again, still holds it (a barrel roll's response, say, which a pen without one never
+/// uses). Only plain values are kept: a number, a switch, a short text, nothing, or an object of
+/// plain fields.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Carried {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Text(String),
+    /// An object of the class `classes[0]` (the classes it comes from after it) with plain fields.
+    Object {
+        classes: Vec<String>,
+        fields: Vec<(String, Carried)>,
+    },
+}
+
+impl Carried {
+    /// Most settings of a brush file kept this way, fields of an object, and bytes of a text: a file
+    /// asking for more has the rest dropped (and told of), not stored.
+    pub const MOST_SETTINGS: usize = 96;
+    pub const MOST_FIELDS: usize = 16;
+    pub const MOST_TEXT: usize = 256;
+
+    /// Whether the value is one that can be kept and written again: finite, short, plain.
+    pub fn is_sound(&self) -> bool {
+        match self {
+            Carried::Null | Carried::Bool(_) | Carried::Int(_) => true,
+            Carried::Real(r) => r.is_finite(),
+            Carried::Text(t) => t.len() <= Self::MOST_TEXT,
+            Carried::Object { classes, fields } => {
+                !classes.is_empty()
+                    && classes.len() <= 8
+                    && classes.iter().all(|c| !c.is_empty() && c.len() <= Self::MOST_TEXT)
+                    && fields.len() <= Self::MOST_FIELDS
+                    && fields.iter().all(|(k, v)| {
+                        !k.is_empty()
+                            && k.len() <= Self::MOST_TEXT
+                            && !matches!(v, Carried::Object { .. })
+                            && v.is_sound()
+                    })
+            }
+        }
+    }
 }
 
 /// What a brush engine outside the app's own (a plugin's) keeps of a brush it draws: the engine's
@@ -648,6 +698,17 @@ pub struct StockImages {
 pub struct StockImage {
     pub name: String,
     pub inverted: bool,
+    /// Whether the person supplied the picture itself (a file with exactly this name, imported
+    /// after the brush): the brush then draws with that picture, not with our stand-in for it. The
+    /// name stays as the file gave it, so the brush written out again names the same picture.
+    pub supplied: bool,
+}
+
+impl StockImage {
+    /// The stock image `name` as a brush file names it, not supplied.
+    pub fn named(name: impl Into<String>, inverted: bool) -> StockImage {
+        StockImage { name: name.into(), inverted, supplied: false }
+    }
 }
 
 /// A brush's maker as its file names them, with their picture and signature (PNG) if it has them.
@@ -781,6 +842,7 @@ impl Brush {
             stock: StockImages::default(),
             secondary: None,
             engine: None,
+            carried: Vec::new(),
         }
     }
 
@@ -852,7 +914,9 @@ impl Brush {
     /// measured, held to an eighth to four times. 1 for any other grain, or where either isn't
     /// known.
     fn stand_in_tile(&self) -> f32 {
-        let (Some(stock), Some(index)) = (&self.stock.grain, self.grain.image) else { return 1.0 };
+        // (a picture the person supplied is the stock image itself: nothing stands in for it)
+        let stock = self.stock.grain.as_ref().filter(|s| !s.supplied);
+        let (Some(stock), Some(index)) = (stock, self.grain.image) else { return 1.0 };
         // a paper or a wash drawn by the stock image's own octaves of noise: a share of that image,
         // fixed to the canvas as wide as it times the file's scale over root two (as a brush
         // file's own image is), moving read as the image is stamp by stamp
@@ -981,7 +1045,7 @@ mod tests {
         let mut b = Brush::round_pen();
         b.grain = Grain { image: Some(crate::textures::grain::FINE_NOISE), scale: 300.0, ..Grain::default() };
         assert_eq!(b.grain_tile(), 300.0);
-        b.stock.grain = Some(StockImage { name: "no such grain.png".into(), inverted: false });
+        b.stock.grain = Some(StockImage::named("no such grain.png", false));
         assert_eq!(b.grain_tile(), 300.0);
         // a pattern drawn to a stock image's proportions: that image's tile (2048 pixels wide at a
         // file scale of 0.1024: 148 pixels)
@@ -1004,7 +1068,7 @@ mod tests {
             image: Some(crate::textures::grain::SHEET),
             ..Grain::default()
         };
-        b.stock.grain = Some(StockImage { name: "Wax-Crayon-Paper.jpg".into(), inverted: false });
+        b.stock.grain = Some(StockImage::named("Wax-Crayon-Paper.jpg", false));
         let tile = 2048.0 * 0.6728 / std::f32::consts::SQRT_2 / 4.0;
         assert!((b.grain_tile() - tile).abs() < 0.5, "{} {tile}", b.grain_tile());
         // moving, a quarter of the moving grain's own tile

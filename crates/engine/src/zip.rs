@@ -81,6 +81,27 @@ impl<'a> ZipReader<'a> {
         })
     }
 
+    /// How many entries have a name an earlier entry has, and hold something else than it (another
+    /// size or checksum): of those, the first is the one read. A name the archive repeats with the
+    /// same contents is no different to read, and isn't counted: Procreate's own sets write each
+    /// `.empty` marker twice (a real set's 274 entries hold 217 names).
+    pub fn repeated_entries(&self) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| {
+                self.by_name.get(&e.name).is_some_and(|&first| {
+                    first != *i && self.entries.get(first).is_some_and(|f| f.size != e.size || f.crc != e.crc)
+                })
+            })
+            .count()
+    }
+
+    /// How many entries have a name an earlier entry has, whatever they hold.
+    pub fn repeated_names(&self) -> usize {
+        self.entries.len().saturating_sub(self.by_name.len())
+    }
+
     /// The size entry `name` says it has once read (`read` gives no more).
     pub fn size(&self, name: &str) -> Option<usize> {
         self.entry(name).map(|e| e.size)

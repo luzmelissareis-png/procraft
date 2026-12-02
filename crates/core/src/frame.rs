@@ -264,12 +264,13 @@ pub fn configure(
         return None;
     }
     log::info!(
-        "surface {}×{} {:?} {:?} {:?}",
+        "surface {}×{} {:?} {:?} {:?}, {} frame in flight",
         config.width,
         config.height,
         config.format,
         config.present_mode,
-        config.color_space
+        config.color_space,
+        config.desired_maximum_frame_latency
     );
     Some(config)
 }

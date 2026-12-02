@@ -495,6 +495,53 @@ fn merging_layers_clipped_to_a_soft_base_keeps_the_picture() {
 }
 
 #[test]
+fn caches_that_would_take_too_much_are_left_out_while_the_layers_fit_and_the_picture_is_the_same() {
+    let Some((gpu, _, _)) = setup() else { return };
+    let docs = [Document::new(W, W), Document::new(W, W)];
+    let canvases = [Canvas::new(&gpu, &docs[0]).unwrap(), Canvas::new(&gpu, &docs[1]).unwrap()];
+    let mut t = Twins { docs, canvases };
+    t.canvases[0].set_cache_composites(true);
+    // as on a canvas of 10000 x 10000, whose four caches (1.5 GB) are more than may be given them
+    t.canvases[0].set_caches_most(1);
+    let bottom = t.docs[0].current();
+    t.each(|doc, canvas| {
+        fill(canvas, doc, bottom, [200, 40, 40]);
+        let middle = doc.add_layer();
+        doc.set_blend(middle, BlendMode::Multiply);
+        paint(canvas, doc, middle, [60, 60, 230], Vec2::new(5.0, 5.0), 4.0, StrokeTool::Paint);
+        let top = doc.add_layer();
+        paint(canvas, doc, top, [40, 200, 40], Vec2::new(10.0, 6.0), 4.0, StrokeTool::Paint);
+        // one below and one above what is worked on: where caches would be made
+        doc.set_current(middle);
+        canvas.invalidate();
+    });
+    t.same(&gpu, 0, "left out");
+    assert!(!t.canvases[0].composites_cached(), "no caches: they would take too much");
+    assert_eq!(t.canvases[0].texture_bytes(), t.canvases[1].texture_bytes(), "and none of their textures");
+    // a stroke on the layer, open then ended, shows as the whole composite shows it
+    for ended in [false, true] {
+        if !ended {
+            t.each(|doc, canvas| {
+                let layer = doc.current();
+                canvas.begin_stroke(layer, StrokeStyle::new(StrokeTool::Paint, [0.9, 0.9, 0.1], 1.0));
+                canvas.add_stamps(&[Stamp::round(Vec2::new(8.0, 12.0), 3.0, 1.0)]);
+            });
+        } else {
+            t.each(|_, canvas| canvas.end_stroke());
+        }
+        t.same(&gpu, 0, if ended { "the stroke ended" } else { "a stroke open" });
+        assert!(!t.canvases[0].composites_cached());
+    }
+    // with room for them: made, the picture the same (a run of plain layers above is flattened
+    // once, so its 8-bit picture can round a step apart), and in more textures
+    t.canvases[0].set_caches_most(u64::MAX);
+    t.canvases[0].invalidate();
+    t.same(&gpu, 2, "with caches");
+    assert!(t.canvases[0].composites_cached());
+    assert!(t.canvases[0].texture_bytes() > t.canvases[1].texture_bytes());
+}
+
+#[test]
 fn a_clipping_group_worked_on_composites_around_caches_as_whole() {
     let Some((gpu, _, _)) = setup() else { return };
     let docs = [Document::new(W, W), Document::new(W, W)];
