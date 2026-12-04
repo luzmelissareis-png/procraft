@@ -1038,17 +1038,40 @@ fn soft_pastel() -> Brush {
     )
 }
 
+/// How Procreate Pocket's own Oil Pastel answers the pen, as its brush file says (read the way this
+/// app reads such a file, so these are Brush Studio's controls): a firmer press leaves the mark
+/// denser, not wider (its size follows the press by a shade less than nothing, its opacity by all of
+/// it, both along a gentle curve); the lean sends paint into the grain without fading the mark; and
+/// it blends with what lies under it as it goes (Intense Blending, a wet pull of 0.35 and a trace of
+/// dilution, the smudge's pull 0.8). Its pictures and its spacing stay this app's own.
+const OIL_PASTEL_HAND: &[(&str, f32)] = &[
+    ("pressure_size", -0.05),
+    ("pressure_opacity", 1.0),
+    ("pressure_size_response", 0.4001),
+    ("pressure_opacity_response", 0.4001),
+    ("pressure_bleed_response", 0.4001),
+    ("tilt_opacity", 0.0),
+    ("tilt_bleed", 0.1861),
+    ("rendering_mode", 5.0),
+    ("wet_dilution", 0.0202),
+    ("wet_pull", 0.3501),
+    ("smudge_pull", 0.7999),
+];
+
 fn oil_pastel() -> Brush {
-    named(
-        "Oil Pastel",
-        Brush {
-            streamline: 0.0,
-            flow: 0.95,
-            max_size: 90.0,
-            grain: paper(grain::CRUMPLED, 180.0, 0.55),
-            rendering: Rendering::Strongest,
-            ..chalk()
-        },
+    with(
+        named(
+            "Oil Pastel",
+            Brush {
+                streamline: 0.0,
+                flow: 0.95,
+                max_size: 90.0,
+                grain: paper(grain::CRUMPLED, 180.0, 0.55),
+                rendering: Rendering::Strongest,
+                ..chalk()
+            },
+        ),
+        OIL_PASTEL_HAND,
     )
 }
 
@@ -2886,6 +2909,42 @@ mod tests {
             }
             assert!(width_leaning(b, 60.0) > upright * 1.5, "{}", b.name);
         }
+    }
+
+    /// The median width and stamp strength of a steady stroke of `b` at `pressure`, the pen upright.
+    fn width_and_strength_pressing(b: &Brush, pressure: f32) -> (f32, f32) {
+        let line = |i: u16| Sample {
+            pos: Vec2::new(f32::from(i) * 3.0, 100.0),
+            pressure,
+            tilt: 0.0,
+            azimuth: 0.0,
+            roll: 0.0,
+            time_ms: f64::from(i) * 8.0,
+        };
+        let mut stroke = StrokeBuilder::new(b.clone(), b.diameter(0.3), Pointer::Stylus);
+        let mut stamps = stroke.add(&(0..200).map(line).collect::<Vec<_>>());
+        stamps.extend(stroke.finish());
+        let median = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        (median(stamps.iter().map(|s| s.radius * 2.0).collect()), median(stamps.iter().map(|s| s.alpha).collect()))
+    }
+
+    #[test]
+    fn oil_pastel_answers_the_pen_as_procreate_pockets_does() {
+        let b = library().into_iter().flat_map(|s| s.brushes).find(|b| b.name == "Oil Pastel").unwrap();
+        for &(key, value) in OIL_PASTEL_HAND {
+            assert!((b.setting(key) - value).abs() < 0.002, "{key}: {} against {value}", b.setting(key));
+        }
+        // it blends as it goes, and the lean does not fade it
+        assert!(b.blends());
+        assert_eq!(b.tilt.opacity, 0.0);
+        // a firmer press leaves a denser mark, not a wider one
+        let (light_width, light_strength) = width_and_strength_pressing(&b, 0.3);
+        let (firm_width, firm_strength) = width_and_strength_pressing(&b, 1.0);
+        assert!((firm_width / light_width - 1.0).abs() < 0.1, "width {light_width} light, {firm_width} firm");
+        assert!(firm_strength > light_strength * 2.0, "strength {light_strength} light, {firm_strength} firm");
     }
 
     #[test]

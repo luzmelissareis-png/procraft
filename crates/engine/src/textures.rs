@@ -2888,6 +2888,19 @@ mod tests {
     }
 
     #[test]
+    fn a_grain_a_brush_file_names_without_an_extension_is_measured_too() {
+        // Procreate Pocket's Eaglehawk names its grain as `Dry-Acrylic-Wash`, the picture's file carrying no extension
+        for name in ["Dry-Acrylic-Wash", "dry-acrylic-wash"] {
+            let tones = stock_grain_tones(name).unwrap_or_else(|| panic!("{name}: no tones"));
+            assert!(tones.windows(2).all(|w| w[0] <= w[1]), "{tones:?}");
+            assert!(stock_grain_features(name).is_some(), "{name}: no feature size");
+            let (width, octaves) = stock_grain_octaves(name).unwrap_or_else(|| panic!("{name}: no octaves"));
+            assert_eq!(width, 2048.0);
+            assert!(octaves.iter().any(|&o| o > 0.0));
+        }
+    }
+
+    #[test]
     fn a_paper_stands_in_varying_at_each_size_as_much_as_it_does() {
         let (width, octaves) = stock_grain_octaves("Wax-Crayon-Paper.jpg").expect("measured");
         assert_eq!(width, 2048.0);
