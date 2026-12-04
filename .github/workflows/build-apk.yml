@@ -3,7 +3,7 @@
 # straight onto the phone.
 #
 #   upstream ProCraft commit 7f73ab1 (the code the last APK was built from)
-#   + the GPU memory fix, the photo-import fix, Procreate brush-import reports, big-canvas memory bounds, Procreate compatibility fidelity and supplying missing pictures   + the Procreate texture library, and Procreate behaviours (the quick pinch in reverse, 250 undo steps, the colour history kept between runs)   + a brush-latency probe (a line per stroke in the log: Help > Share log) and one Undo step for a selection that was moved   (eight patches, inside this file)
+#   + the GPU memory fix, the photo-import fix, Procreate brush-import reports, big-canvas memory bounds, Procreate compatibility fidelity and supplying missing pictures   + the Procreate texture library, and Procreate behaviours (the quick pinch in reverse, 250 undo steps, the colour history kept between runs)   + a brush-latency probe (a line per stroke in the log: Help > Share log) and one Undo step for a selection that was moved   + the Oil Pastel brush answering the pen as Procreate Pocket's does (a firmer press leaves it denser, not wider) and the Dry-Acrylic-Wash grain measured   (nine patches, inside this file)
 #   + its own app id, "ProCraft fix 2": it installs NEXT TO the ProCraft already on the phone (and next to any
 #     earlier "ProCraft fix"); nothing is replaced, no artwork is touched
 #   + one signing key, the same in every build: each APK from this file installs as an update of the last one
@@ -35,7 +35,7 @@ env:
   RUST_VERSION: "1.99.0"
   NDK_VERSION: "29.0.14206865"
   UPSTREAM_COMMIT: 7f73ab17fabe2b4a536a564c1dbdc702833ee407
-  BUILD_LABEL: "latency-probe-undo"
+  BUILD_LABEL: "oil-pastel-hand"
   EXPECTED_CERT_SHA256: "ca1e7af846363446559d3b9d5b23a381ebcabf63668288b6d8d1ce02af11c492"
   VARIANT: ${{ inputs.variant || (endsWith(github.ref_name, '-debug') && 'debug' || 'release') }}
 
@@ -2830,6 +2830,57 @@ jobs:
           +3Zte02BjRiAED3+2pggUv4RT/226Scv5MeCd7ZESVYfl5CjIVsB/kNydZJ0rdnhs/8D2HjoTc8b
           AQA=
           EOF
+          tr -d '\r' <<'EOF' | base64 -d | gunzip >"$d/9-oil-pastel-hand-and-dry-acrylic-wash.patch"
+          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
+          AA==
+          EOF
           tr -d '\r' <<'EOF' | (cd "$d" && sha256sum -c)
           0f5fdd481f886c3367ee5094f76cbb1648f2631f10ec2f0e4e6c60e860a7a7e4  1-memory-fix-and-photo-import.patch
           08c8a9557c1f25f96bbc55458ccdbbead1385bed787978528ae2124589bf518e  2-side-by-side-install.patch
@@ -2839,6 +2890,7 @@ jobs:
           0aad7b32e03912e2e77bd2d55cb48579e1093f9086ad4afcaca96ffb526c389e  6-procreate-texture-library.patch
           2fde3589e1e9b3739a88a73a5eb1acabc5bec2039751c9a4660c931d8373d15c  7-quick-pinch-reverse-undo-250-colour-history.patch
           b9711f3790ab96d25b99860872d9122c15b7f3ccc09bf2cd467fbc4a451dae8f  8-latency-probe-undo-joined.patch
+          258e350b3c9296486f958bc0bf907ca54bb652343481022dd06758b59d239082  9-oil-pastel-hand-and-dry-acrylic-wash.patch
           EOF
           for p in "$d"/*.patch; do
             echo "== $p"
@@ -3023,7 +3075,7 @@ jobs:
           tag="fix-build-$GITHUB_RUN_NUMBER-$VARIANT"
           gh release create "$tag" --prerelease --target "$GITHUB_SHA" \
             --title "ProCraft fix $VERSION ($VARIANT build $GITHUB_RUN_NUMBER)" \
-            --notes "Tap the .apk below on your phone to download it, then open it to install. It appears as ProCraft fix 2, next to your ProCraft. Every later build signed with this same key installs over it as an update. Built from upstream ProCraft ${UPSTREAM_COMMIT::7} with the memory fixes, the Procreate brush-import reports, the big-canvas memory bounds, Procreate compatibility fidelity, a way to supply the pictures a brush set lacks, and the Procreate GL-* texture library in the brush editor (10 shapes + 9 grains), Procreate behaviours (quick pinch in reverse, 250 undo steps, colour history kept), and a brush-latency probe that writes one line per stroke to the log (Help > Share log) plus one Undo step for a selection that was moved ($BUILD_LABEL); signed with a fixed debug key (certificate SHA-256 $EXPECTED_CERT_SHA256)." \
+            --notes "Tap the .apk below on your phone to download it, then open it to install. It appears as ProCraft fix 2, next to your ProCraft. Every later build signed with this same key installs over it as an update. Built from upstream ProCraft ${UPSTREAM_COMMIT::7} with the memory fixes, the Procreate brush-import reports, the big-canvas memory bounds, Procreate compatibility fidelity, a way to supply the pictures a brush set lacks, and the Procreate GL-* texture library in the brush editor (10 shapes + 9 grains), Procreate behaviours (quick pinch in reverse, 250 undo steps, colour history kept), and a brush-latency probe that writes one line per stroke to the log (Help > Share log) plus one Undo step for a selection that was moved, an Oil Pastel that answers the pen as Procreate Pocket's does (a firmer press leaves it denser, not wider) and the Dry-Acrylic-Wash grain measured ($BUILD_LABEL); signed with a fixed debug key (certificate SHA-256 $EXPECTED_CERT_SHA256)." \
             dist/*
 
       - name: Keep the build log
