@@ -15821,3 +15821,366 @@ fn a_transform_with_a_selection_is_one_undo_step_for_the_pixels_and_the_selectio
     assert!(layer_rgba(&s, layer) == pixels_after);
     assert_eq!(selection(&s), selection_after);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Procreate Pocket's own brushes through this app's importer. The 205 stock brushes' settings
+// (`Brush.archive`, no pictures) are packed as a set file by the analysis scripts; point
+// `PROCRAFT_IPA_SET` at it and `PROCRAFT_PROBE_OUT` at a folder:
+//   PROCRAFT_IPA_SET=... PROCRAFT_PROBE_OUT=... cargo test -p procraft-core --lib -- --ignored --nocapture probe_pocket
+// Prints and writes what the importer did with each brush (`pocket-import.tsv`), the whole report,
+// and, for a few brushes that this app has a namesake of, the two sets of controls side by side.
+
+fn probe_texture_kind(t: &procraft_engine::brushfile::Texture) -> String {
+    use procraft_engine::brushfile::Texture;
+    match t {
+        Texture::None => "none".to_owned(),
+        Texture::Stock { name, inverted } => format!("stock:{name}{}", if *inverted { ":inv" } else { "" }),
+        Texture::Image { bytes, .. } => format!("image:{}B", bytes.len()),
+    }
+}
+
+#[test]
+#[ignore]
+fn probe_pocket_stock_set_through_the_importer() {
+    let Ok(path) = std::env::var("PROCRAFT_IPA_SET") else {
+        eprintln!("PROCRAFT_IPA_SET is not set: nothing to do");
+        return;
+    };
+    let bytes = std::fs::read(&path).unwrap();
+    let set = procraft_engine::brushfile::SetFile::open(&bytes).expect("a set file");
+    let mut tsv = String::from("index\tname\tshape\tgrain\tsecond\tunread\tcarried\tproblems\tsettings\n");
+    for (i, folder) in set.folders.iter().enumerate() {
+        match set.read(folder) {
+            Ok(f) => {
+                let settings: Vec<String> = f.settings.iter().map(|(k, v)| format!("{k}={v:.5}")).collect();
+                let carried: Vec<&str> = f.carried.iter().map(|(k, _)| k.as_str()).collect();
+                tsv.push_str(&format!(
+                    "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{}|max_size={:.5}|min_size={:?}|angle={:.5}\n",
+                    f.name,
+                    probe_texture_kind(&f.shape),
+                    probe_texture_kind(&f.grain),
+                    f.secondary.as_ref().map_or("-".to_owned(), |s| format!("{}/{}", probe_texture_kind(&s.shape), probe_texture_kind(&s.grain))),
+                    f.unread.join(","),
+                    carried.join(","),
+                    f.problems,
+                    settings.join(";"),
+                    f.max_size,
+                    f.min_size,
+                    f.shape_angle
+                ));
+            }
+            Err(why) => tsv.push_str(&format!("{i}\t{folder}\tFAILED: {}\n", why.text())),
+        }
+    }
+    if let Ok(dir) = std::env::var("PROCRAFT_PROBE_OUT") {
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(format!("{dir}/pocket-import.tsv"), &tsv).unwrap();
+    }
+    // the app's own import, with its report
+    let Some(crate::ReadBrushes::Set { brushes, report: Some(report), .. }) =
+        crate::read_any_brushes(&bytes, Some("pocket-stock-parameters.brushset".into()))
+    else {
+        panic!("a set with its report");
+    };
+    let mut out = String::new();
+    for line in report.lines() {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "SUMMARY brushes={} listed={} approximated={} limited={} failed={}\nUNREAD {:?}\nCARRIED {:?}\nMISSING {:?}\n",
+        brushes.len(),
+        report.listed,
+        report.approximated(),
+        report.limited(),
+        report.failed.len(),
+        report.unread,
+        report.carried,
+        report.missing_pictures()
+    ));
+    eprintln!("{out}");
+    if let Ok(dir) = std::env::var("PROCRAFT_PROBE_OUT") {
+        std::fs::write(format!("{dir}/pocket-report.txt"), &out).unwrap();
+    }
+}
+
+/// The controls of the imported Procreate brush `name` next to this app's own brush of that name.
+#[test]
+#[ignore]
+fn probe_pocket_namesakes_against_the_shipped_brushes() {
+    let Ok(path) = std::env::var("PROCRAFT_IPA_SET") else {
+        eprintln!("PROCRAFT_IPA_SET is not set: nothing to do");
+        return;
+    };
+    let bytes = std::fs::read(&path).unwrap();
+    let Some(s) = session(256, 256) else { return };
+    let before = s.brush_library().len();
+    let set_at = s.import_any_brushes(bytes.clone(), Some("pocket-stock-parameters.brushset".into()), 0).expect("imported") as usize;
+    let library = s.brush_library();
+    eprintln!("library had {before} sets, now {}; imported set is #{set_at} ({:?}, {} brushes)", library.len(), library[set_at].name, library[set_at].brushes.len());
+    let file = procraft_engine::brushfile::SetFile::open(&bytes).unwrap();
+    let mut table = String::new();
+    let names = std::env::var("PROCRAFT_PROBE_NAMES").unwrap_or_else(|_| "Oil Pastel,Chalk,Soft Pastel,Charcoal Block,Vine Charcoal,Willow Charcoal,Wax Crayon,Conte".to_owned());
+    for name in names.split(',') {
+        let folder = name.replace(' ', "-");
+        let Ok(f) = file.read(&folder) else {
+            eprintln!("no Procreate brush folder {folder}");
+            continue;
+        };
+        let imported = library[set_at].brushes.iter().find(|b| b.name == f.name);
+        let theirs = library.iter().enumerate().filter(|(i, _)| *i != set_at).find_map(|(i, set)| set.brushes.iter().find(|b| b.name == name).map(|b| (i, b.index)));
+        let Some(imported) = imported else { continue };
+        table.push_str(&format!("=== {name}: imported set #{set_at} brush {}; shipped {:?}\n", imported.index, theirs));
+        s.select_brush(set_at as u32, imported.index);
+        let imp: Vec<(String, f32)> = f.settings.iter().map(|(k, _)| (k.clone(), s.current_brush_setting(k.clone()))).collect();
+        let shipped: Option<Vec<f32>> = theirs.map(|(set, index)| {
+            s.select_brush(set as u32, index);
+            f.settings.iter().map(|(k, _)| s.current_brush_setting(k.clone())).collect()
+        });
+        for (n, (k, v)) in imp.iter().enumerate() {
+            let other = shipped.as_ref().map(|o| o[n]);
+            let mark = match other {
+                Some(o) if (o - v).abs() > 0.005 => "  <-- differs",
+                _ => "",
+            };
+            table.push_str(&format!("{k:36} procreate {v:9.4}   shipped {}{mark}\n", other.map_or("-".to_owned(), |o| format!("{o:9.4}"))));
+        }
+    }
+    eprintln!("{table}");
+    if let Ok(dir) = std::env::var("PROCRAFT_PROBE_OUT") {
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(format!("{dir}/pocket-namesakes.txt"), &table).unwrap();
+    }
+}
+
+/// The stand-ins this app draws for the stock pictures named in `PROCRAFT_PROBE_PICTURES` (`g:<file>`
+/// for a grain, `s:<file>` for a shape, comma-separated), as grey PNGs in `PROCRAFT_PROBE_OUT`.
+#[test]
+#[ignore]
+fn probe_pocket_stand_in_pictures() {
+    use procraft_engine::brushfile::Texture;
+    use procraft_engine::textures;
+    let Ok(list) = std::env::var("PROCRAFT_PROBE_PICTURES") else {
+        eprintln!("PROCRAFT_PROBE_PICTURES is not set: nothing to do");
+        return;
+    };
+    let side = procraft_engine::textures::TEXTURE_SIZE as u32;
+    for item in list.split(',').filter(|s| !s.is_empty()) {
+        let (kind, name) = item.split_at(2);
+        let texture = Texture::Stock { name: name.to_owned(), inverted: false };
+        let pixels: Option<Vec<u8>> = if kind == "g:" {
+            let (index, source) = crate::brush_files::grain_for(&texture, None);
+            source.map(|s| s.pixels.to_vec()).or_else(|| index.and_then(|i| textures::grains().into_iter().nth(i as usize)).map(|g| g.pixels))
+        } else {
+            let (index, source, hardness) = crate::brush_files::shape_for(&texture);
+            eprintln!("shape {name}: index {index:?}, own source {}, hardness {hardness:?}", source.is_some());
+            source.map(|s| s.pixels.to_vec()).or_else(|| index.and_then(|i| textures::shapes().into_iter().nth(i as usize)).map(|g| g.pixels))
+        };
+        match pixels {
+            Some(p) if p.len() == (side * side) as usize => {
+                let rgba: Vec<u8> = p.iter().flat_map(|&v| [v, v, v, 255]).collect();
+                probe_png(&format!("standin_{}_{}", &kind[..1], name.rsplit_once('.').map_or(name, |(s, _)| s)), side, side, &rgba);
+                eprintln!("stand-in {item}: {} pixels written", p.len());
+            }
+            other => eprintln!("stand-in {item}: none ({:?})", other.map(|p| p.len())),
+        }
+    }
+}
+
+/// A stylus stroke along `path`, a sample about every 3 px, 8 ms apart, its pressure a function of
+/// how far along it is (0..1), the pen leaning `tilt` radians towards `orientation`.
+fn probe_stylus_path(s: &CanvasSession, path: &[(f32, f32)], pressure: &dyn Fn(f32) -> f32, tilt: f32, orientation: f32) {
+    let mut pts: Vec<(f32, f32)> = vec![path[0]];
+    for w in path.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let n = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / 3.0).ceil().max(1.0) as usize;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            pts.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+    }
+    let last = pts.len() - 1;
+    let at = |i: usize| PenSample {
+        x: pts[i].0,
+        y: pts[i].1,
+        pressure: pressure(i as f32 / last as f32),
+        tilt,
+        orientation,
+        time_ms: i as f64 * 8.0,
+        roll: 0.0,
+    };
+    s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+    if last > 1 {
+        s.stroke_add((1..last).map(at).collect());
+    }
+    s.stroke_end(vec![at(last)]);
+}
+
+/// Oil Pastel before and after, one trajectory over blue cloth with a white bar: the brush as shipped,
+/// Procreate Pocket's own Oil Pastel through the importer (`PROCRAFT_IPA_SET`), and the shipped brush
+/// with Procreate's pressure, tilt, mixing, flow and spacing controls. Writes one PNG per variant and
+/// prints how wide and how strong each pass came out.
+#[test]
+#[ignore]
+fn probe_oil_pastel_before_and_after() {
+    const W: u32 = 512;
+    const H: u32 = 512;
+    // Procreate Pocket's Oil Pastel, as this app's controls read them after the importer (the
+    // controls that don't depend on which picture the brush draws with)
+    let procreate: [(&str, f32); 17] = [
+        ("spacing", 0.1482),
+        ("flow", 1.0),
+        ("wet_dilution", 0.0202),
+        ("wet_pull", 0.3501),
+        ("smudge_pull", 0.7999),
+        ("pressure_size", -0.05),
+        ("pressure_opacity", 1.0),
+        ("pressure_size_response", 0.4001),
+        ("pressure_opacity_response", 0.4001),
+        ("pressure_bleed_response", 0.4001),
+        ("tilt_opacity", 0.0),
+        ("tilt_bleed", 0.1861),
+        ("rendering_mode", 5.0),
+        ("orient_to_screen", 1.0),
+        ("randomized", 0.0),
+        ("hover_pressure", 0.1),
+        ("hover_fill", 2.0),
+    ];
+    let set_bytes = std::env::var("PROCRAFT_IPA_SET").ok().and_then(|p| std::fs::read(p).ok());
+    let yellow = [0.98f32, 0.78, 0.12];
+    let blue = [0.10f32, 0.22, 0.70];
+    let ramp = |t: f32| 0.15 + 0.85 * (std::f32::consts::PI * t).sin();
+    for variant in ["shipped", "procreate_imported", "shipped_with_procreate_controls"] {
+        let Some(s) = session(W, W) else { return };
+        // the brush's size slider, found so that a tap is about 44 px across
+        let choose = |s: &CanvasSession| -> Option<()> {
+            match variant {
+                "procreate_imported" => {
+                    let bytes = set_bytes.clone()?;
+                    let at = s.import_any_brushes(bytes, Some("pocket-stock-parameters.brushset".into()), 0)? as usize;
+                    let index = s.brush_library()[at].brushes.iter().find(|b| b.name == "Oil Pastel")?.index;
+                    s.select_brush(at as u32, index);
+                }
+                _ => {
+                    assert!(probe_pick(s, "Oil Pastel"));
+                }
+            }
+            if variant == "shipped_with_procreate_controls" {
+                s.studio_begin();
+                for (k, v) in procreate {
+                    s.set_studio_setting(k.to_owned(), v);
+                }
+                s.studio_end(true);
+            }
+            Some(())
+        };
+        // blue cloth, a white bar
+        s.add_layer();
+        probe_pick(&s, "Round Brush");
+        s.set_color(blue[0], blue[1], blue[2]);
+        s.set_brush_size(0.9);
+        for y in (0..H as i32 + 40).step_by(40) {
+            probe_stroke(&s, PointerKind::Finger, &[(-20.0, y as f32), (W as f32 + 20.0, y as f32)], 1.0, 4.0, 0);
+        }
+        s.set_color(0.96, 0.96, 0.96);
+        s.set_brush_size(0.12);
+        probe_stroke(&s, PointerKind::Finger, &[(250.0, 10.0), (250.0, 500.0)], 1.0, 4.0, 0);
+        let background = probe_composite(&s);
+        if choose(&s).is_none() {
+            eprintln!("probe oil-ba | {variant}: not available (no set file?)");
+            continue;
+        }
+        s.set_color(yellow[0], yellow[1], yellow[2]);
+        // size: the height of a short pass at full pressure, searched for 30 px
+        let mut slider = 0.34f32;
+        let (mut lo, mut hi) = (0.01f32, 1.0f32);
+        for _ in 0..8 {
+            s.set_brush_size(slider);
+            let before = probe_composite(&s);
+            probe_stylus_path(&s, &[(60.0, 360.0), (160.0, 360.0)], &|_| 1.0, 0.0, 0.0);
+            let after = probe_composite(&s);
+            let (mut y0, mut y1) = (usize::MAX, 0usize);
+            for y in 300..420usize {
+                for x in 90..130usize {
+                    let i = (y * 512 + x) * 4;
+                    if (0..3).any(|k| after[i + k].abs_diff(before[i + k]) > 25) {
+                        y0 = y0.min(y);
+                        y1 = y1.max(y);
+                    }
+                }
+            }
+            let changed = (0..before.len() / 4).filter(|&i| before[i * 4..i * 4 + 3] != after[i * 4..i * 4 + 3]).count();
+            let most = (0..before.len()).map(|i| before[i].abs_diff(after[i])).max().unwrap_or(0);
+            eprintln!("probe oil-ba | {variant}: calibration {slider:.3}: {changed} px changed anywhere, at most {most}");
+            let undone = s.undo();
+            let height = if y1 >= y0 { (y1 - y0 + 1) as f32 } else { 0.0 };
+            eprintln!("probe oil-ba | {variant}: calibration slider {slider:.3} -> height {height} (rows {y0}..{y1}), undo {undone:?}");
+            if height < 30.0 {
+                lo = slider;
+            } else {
+                hi = slider;
+            }
+            slider = (lo + hi) / 2.0;
+        }
+        s.set_brush_size(slider);
+        eprintln!("probe oil-ba | {variant}: size slider {slider:.3}");
+        // the passes
+        probe_stylus_path(&s, &[(40.0, 50.0), (470.0, 50.0)], &ramp, 0.0, 0.0);
+        probe_stylus_path(&s, &[(40.0, 110.0), (470.0, 110.0)], &|_| 0.5, 0.0, 0.0);
+        probe_stylus_path(&s, &[(40.0, 170.0), (470.0, 170.0)], &|_| 1.0, 0.0, 0.0);
+        probe_stylus_path(&s, &[(40.0, 230.0), (470.0, 230.0)], &|_| 0.6, 0.9, 0.0);
+        probe_stylus_path(&s, &[(40.0, 290.0), (470.0, 290.0)], &|_| 0.6, 0.0, 0.0);
+        probe_stylus_path(&s, &[(40.0, 345.0), (200.0, 352.0), (330.0, 340.0), (470.0, 350.0)], &|_| 0.8, 0.0, 0.0);
+        probe_stylus_path(&s, &[(40.0, 420.0), (470.0, 420.0)], &|t| 0.3 + 0.7 * t, 0.0, 0.0);
+        let seen = probe_composite(&s);
+        probe_png(&format!("oilba_{variant}"), W, H, &seen);
+        // how wide and how strong, in bands along each pass
+        let strength_of = |y: usize, x: usize| -> f32 {
+            let i = (y * W as usize + x) * 4;
+            let mut num = 0.0;
+            let mut den = 0.0;
+            for k in 0..3 {
+                num += (f32::from(seen[i + k]) - f32::from(background[i + k])).abs();
+                den += (yellow[k] * 255.0 - f32::from(background[i + k])).abs();
+            }
+            (num / den.max(1.0)).min(1.5)
+        };
+        let band = |row: usize, x0: usize, x1: usize| -> (f32, f32) {
+            let (mut widths, mut strengths, mut n) = (0.0f32, 0.0f32, 0.0f32);
+            for x in x0..x1 {
+                let mut inked = 0usize;
+                let mut top = 0.0f32;
+                for y in row.saturating_sub(24)..(row + 24).min(H as usize) {
+                    let v = strength_of(y, x);
+                    if v > 0.08 {
+                        inked += 1;
+                    }
+                    top = top.max(v);
+                }
+                widths += inked as f32;
+                strengths += top;
+                n += 1.0;
+            }
+            (widths / n, strengths / n)
+        };
+        let (a, b, c) = (band(50, 50, 90), band(50, 235, 275), band(50, 440, 470));
+        eprintln!(
+            "probe oil-ba | {variant} | pressure ramp 0.15->1->0.15: width/strength light-start {:.0}px/{:.0}%  peak {:.0}px/{:.0}%  light-end {:.0}px/{:.0}%",
+            a.0, a.1 * 100.0, b.0, b.1 * 100.0, c.0, c.1 * 100.0
+        );
+        for (label, row) in [("constant 0.5", 110usize), ("constant 1.0", 170), ("tilted 0.9 rad, 0.6", 230), ("upright 0.6", 290)] {
+            let (w, st) = band(row, 120, 420);
+            eprintln!("probe oil-ba | {variant} | {label}: width {w:.0}px strength {:.0}%", st * 100.0);
+        }
+        // mixing at the white bar: the pass across it at 0.8 pressure (y~345..372)
+        let at = |x: usize, y: usize| {
+            let i = (y * W as usize + x) * 4;
+            [seen[i], seen[i + 1], seen[i + 2]]
+        };
+        eprintln!(
+            "probe oil-ba | {variant} | colour on the white bar under the pass {:?}, beside it {:?}",
+            at(250, 345),
+            at(300, 345)
+        );
+    }
+}
