@@ -4040,7 +4040,7 @@ mod tests {
 
     #[test]
     fn a_setting_past_the_end_of_its_control_is_drawn_at_the_end_and_told_of() {
-        // a file whose jitters are 200% (13.78 for each: the control's end is 100%, which is 3)
+        // a file whose jitters are 200% (13.78 for each: the control's end is 173%, which is 10)
         let picture = sized_gray_png(256, 256, &vec![200; 256 * 256]);
         let file = sample_set(&[Brush { name: "Jittery".into(), ..Brush::round_pen() }], |_| picture.clone());
         let set = brushfile::SetFile::open(&file).expect("a set");
@@ -4050,9 +4050,10 @@ mod tests {
         }
         let brush = brush_from(&read);
         // drawn with the control's end: neither 2 nor left out
-        assert_eq!((brush.setting("jitter_lateral"), brush.setting("jitter_linear")), (1.0, 1.0));
+        let end = procraft_engine::stroke::jitter_control_most();
+        assert_eq!((brush.setting("jitter_lateral"), brush.setting("jitter_linear")), (end, end));
         let about = brush_report::report_for(&read, &brush);
-        let held = |key: &str| Note::Held { key: key.into(), file: "13.784".into(), held: "3".into() };
+        let held = |key: &str| Note::Held { key: key.into(), file: "13.784".into(), held: "10".into() };
         assert_eq!(about.notes, vec![held("plotJitter"), held("plotJitterLongitudinal")]);
         // it is no stand-in for a picture, and is told apart from one
         assert!(about.limited() && !about.approximated());
@@ -4068,7 +4069,7 @@ mod tests {
         let log = report.lines().join("\n");
         assert!(
             log.contains(
-                "Jittery: plotJitter is 13.784 in the file, past the end of this app's control for it: held at 3"
+                "Jittery: plotJitter is 13.784 in the file, past the end of this app's control for it: held at 10"
             ),
             "{log}"
         );
