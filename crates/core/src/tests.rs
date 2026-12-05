@@ -16184,3 +16184,132 @@ fn probe_oil_pastel_before_and_after() {
         );
     }
 }
+
+/// Cloning with the brush picked for painting: the same six bars cloned down the page with the soft
+/// airbrush (the only brush cloning had) and with brushes of their own, each at a size of about 34 px
+/// and at the same pressure. Writes `clone_with_brushes.png` (the four side by side) when
+/// PROCRAFT_PROBE_OUT is set, and prints how much each laid down.
+#[test]
+#[ignore]
+fn probe_clone_with_any_brush() {
+    const W: usize = 400;
+    // sets the slider so the brush is `target` px across (the first from the bottom of the slider that gets there)
+    let calibrate = |s: &CanvasSession, target: f32| {
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..24 {
+            let mid = (lo + hi) / 2.0;
+            s.set_brush_size(mid);
+            if s.info().brush_diameter < target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        s.set_brush_size(hi);
+        s.info().brush_diameter
+    };
+    let panels: [(&str, Option<(u32, u32)>); 4] =
+        [("soft airbrush", Some((3, 0))), ("Oil Pastel", None), ("Chalk", None), ("Vine Charcoal", None)];
+    let mut sheet = vec![255u8; W * 4 * W * 4];
+    for (n, (name, place)) in panels.iter().enumerate() {
+        let Some(s) = session(W as u32, W as u32) else { return };
+        // the bars, in a pen at 40 px
+        probe_pick(&s, "Round Pen");
+        calibrate(&s, 40.0);
+        let colours = [(0.85, 0.1, 0.1), (0.95, 0.55, 0.1), (0.95, 0.85, 0.15), (0.2, 0.65, 0.25), (0.15, 0.35, 0.85), (0.5, 0.2, 0.7)];
+        for (i, (r, g, b)) in colours.iter().enumerate() {
+            s.set_color(*r, *g, *b);
+            probe_stylus_path(&s, &[(50.0 + 60.0 * i as f32, 30.0), (50.0 + 60.0 * i as f32, 150.0)], &|_| 1.0, 0.0, 0.0);
+        }
+        // the brush for the clone
+        match place {
+            Some((set, index)) => assert!(s.select_brush(*set, *index)),
+            None => assert!(probe_pick(&s, name), "no brush named {name}"),
+        }
+        assert!(s.clone_begin());
+        let across = calibrate(&s, 34.0);
+        s.set_brush_opacity(1.0);
+        s.clone_source(50.0, 90.0);
+        let path = [(50.0, 300.0), (120.0, 262.0), (190.0, 320.0), (260.0, 270.0), (350.0, 300.0)];
+        probe_stylus_path(&s, &path, &|_| 0.8, 0.0, 0.0);
+        s.adjust_end(true);
+        let rgba = probe_composite(&s);
+        let painted = rgba.chunks_exact(4).enumerate().filter(|(i, p)| i / W >= 220 && (p[0] < 235 || p[1] < 235 || p[2] < 235)).count();
+        eprintln!("probe clone | {name:14} | {across:.1} px across | {painted} px laid down below the bars");
+        for y in 0..W {
+            let (from, to) = (y * W * 4, (y * 4 * W) + n * W * 4);
+            sheet[to..to + W * 4].copy_from_slice(&rgba[from..from + W * 4]);
+        }
+    }
+    probe_png("clone_with_brushes", (W * 4) as u32, W as u32, &sheet);
+}
+
+/// Oil Pastel painted on an empty layer, as shipped and with its rendering mode set to others: how
+/// much each laid down (pixels no longer white) at three pressures.
+#[test]
+#[ignore]
+fn probe_oil_pastel_on_an_empty_layer() {
+    const W: usize = 300;
+    for mode in [None, Some(1.0f32), Some(3.0), Some(4.0), Some(5.0)] {
+        let mut counts = Vec::new();
+        for pressure in [0.3f32, 0.6, 1.0] {
+            let Some(s) = session(W as u32, W as u32) else { return };
+            assert!(probe_pick(&s, "Oil Pastel"));
+            if let Some(m) = mode {
+                s.studio_begin();
+                s.set_studio_setting("rendering_mode".to_owned(), m);
+                s.studio_end(true);
+            }
+            let mode_now = s.current_brush_setting("rendering_mode".to_owned());
+            s.set_brush_size(0.5);
+            s.set_brush_opacity(1.0);
+            s.set_color(0.9, 0.1, 0.1);
+            probe_stylus_path(&s, &[(40.0, 150.0), (260.0, 150.0)], &|_| pressure, 0.0, 0.0);
+            let rgba = probe_composite(&s);
+            let painted = rgba.chunks_exact(4).filter(|p| p[1] < 235 || p[2] < 235).count();
+            counts.push((pressure, painted, mode_now));
+        }
+        eprintln!("probe empty-layer | mode set {mode:?} | {counts:?}");
+    }
+}
+
+/// Cloning with Oil Pastel, as shipped and with one part of it changed at a time: how much of a red
+/// bar each copied (pixels no longer white below the bar).
+#[test]
+#[ignore]
+fn probe_clone_with_oil_pastel_variants() {
+    const W: usize = 300;
+    let variants: [(&str, &[(&str, f32)]); 7] = [
+        ("as shipped", &[]),
+        ("mode 1", &[("rendering_mode", 1.0)]),
+        ("mode 4", &[("rendering_mode", 4.0)]),
+        ("wet off", &[("wet_pull", 0.0), ("wet_dilution", 0.0), ("smudge_pull", 0.0)]),
+        ("mode 1, wet off", &[("rendering_mode", 1.0), ("wet_pull", 0.0), ("wet_dilution", 0.0), ("smudge_pull", 0.0)]),
+        ("mode 1, bleed off", &[("rendering_mode", 1.0), ("tilt_bleed", 0.0)]),
+        ("mode 3, wet off", &[("rendering_mode", 3.0), ("wet_pull", 0.0), ("wet_dilution", 0.0), ("smudge_pull", 0.0)]),
+    ];
+    for (name, changes) in variants {
+        let Some(s) = session(W as u32, W as u32) else { return };
+        probe_pick(&s, "Round Pen");
+        s.set_brush_size(0.5);
+        s.set_color(0.9, 0.1, 0.1);
+        probe_stylus_path(&s, &[(40.0, 80.0), (260.0, 80.0)], &|_| 1.0, 0.0, 0.0);
+        assert!(probe_pick(&s, "Oil Pastel"));
+        if !changes.is_empty() {
+            s.studio_begin();
+            for (k, v) in changes {
+                s.set_studio_setting((*k).to_owned(), *v);
+            }
+            s.studio_end(true);
+        }
+        assert!(s.clone_begin());
+        s.set_brush_size(0.5);
+        s.set_brush_opacity(1.0);
+        s.clone_source(150.0, 80.0);
+        probe_stylus_path(&s, &[(50.0, 200.0), (250.0, 200.0)], &|_| 0.8, 0.0, 0.0);
+        s.adjust_end(true);
+        let rgba = probe_composite(&s);
+        let copied = rgba.chunks_exact(4).enumerate().filter(|(i, p)| i / W >= 150 && (p[1] < 235 || p[2] < 235)).count();
+        eprintln!("probe clone oil | {name:18} | copied {copied} px");
+    }
+}
