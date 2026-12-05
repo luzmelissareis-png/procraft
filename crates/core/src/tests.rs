@@ -16346,3 +16346,47 @@ fn probe_clone_sliders_of_a_brush_set() {
     }
     eprintln!("probe set clone | {with} of {total} brushes carry sliders of their own for cloning");
 }
+
+/// Procreate Pocket's Glimmer as the importer holds its jitter now (the file's 7.929), and as it was
+/// held before, at the studio slider's end (a file's 3): how far its stamps are thrown from a straight
+/// stroke. BRUSH_SET names the set; the pictures go to PROCRAFT_PROBE_OUT.
+#[test]
+#[ignore]
+fn probe_glimmer_jitter_reach() {
+    const W: usize = 500;
+    let path = std::env::var("BRUSH_SET").expect("BRUSH_SET must name the brush set");
+    for (name, held) in [("held at the sliders end", true), ("as the file asks", false)] {
+        let Some(s) = session(W as u32, W as u32) else { return };
+        let set = s.import_any_brushes(std::fs::read(&path).unwrap(), Some("set.brushset".into()), 0).unwrap();
+        let index = s.brush_library()[set as usize].brushes.iter().find(|b| b.name == "Glimmer").expect("Glimmer").index;
+        assert!(s.select_brush(set, index));
+        if held {
+            s.studio_begin();
+            for k in ["jitter_lateral", "jitter_linear"] {
+                s.set_studio_setting(k.to_owned(), 1.0);
+            }
+            s.studio_end(true);
+        }
+        s.set_color(0.15, 0.10, 0.55);
+        s.set_brush_size(0.4);
+        probe_stylus_path(&s, &[(60.0, 250.0), (440.0, 250.0)], &|_| 0.7, 0.0, 0.0);
+        let rgba = probe_composite(&s);
+        let mut off: Vec<f32> = rgba
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(_, p)| p[0] < 235 || p[1] < 235 || p[2] < 235)
+            .map(|(i, _)| ((i / W) as f32 - 250.0).abs())
+            .collect();
+        off.sort_by(f32::total_cmp);
+        let at = |q: f32| off.get(((off.len() as f32 - 1.0) * q) as usize).copied().unwrap_or(0.0);
+        eprintln!(
+            "probe glimmer | {name:24} | ink {:6} px | distance from the line: median {:5.1} | 90% within {:5.1} | 99% within {:5.1} | farthest {:5.1}",
+            off.len(),
+            at(0.5),
+            at(0.9),
+            at(0.99),
+            off.last().copied().unwrap_or(0.0)
+        );
+        probe_png(&format!("glimmer_{}", if held { "held" } else { "file" }), W as u32, W as u32, &rgba);
+    }
+}
