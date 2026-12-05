@@ -3,7 +3,7 @@
 # straight onto the phone.
 #
 #   upstream ProCraft commit 7f73ab1 (the code the last APK was built from)
-#   + the GPU memory fix, the photo-import fix, Procreate brush-import reports, big-canvas memory bounds, Procreate compatibility fidelity and supplying missing pictures   + the Procreate texture library, and Procreate behaviours (the quick pinch in reverse, 250 undo steps, the colour history kept between runs)   + a brush-latency probe (a line per stroke in the log: Help > Share log) and one Undo step for a selection that was moved   + the Oil Pastel brush answering the pen as Procreate Pocket's does (a firmer press leaves it denser, not wider) and the Dry-Acrylic-Wash grain measured   + Clone painting with the brush picked for painting (each brush keeping its own clone size and opacity; a brush that mixes wet, like Oil Pastel, copies too)   (ten patches, inside this file)
+#   + the GPU memory fix, the photo-import fix, Procreate brush-import reports, big-canvas memory bounds, Procreate compatibility fidelity and supplying missing pictures   + the Procreate texture library, and Procreate behaviours (the quick pinch in reverse, 250 undo steps, the colour history kept between runs)   + a brush-latency probe (a line per stroke in the log: Help > Share log) and one Undo step for a selection that was moved   + the Oil Pastel brush answering the pen as Procreate Pocket's does (a firmer press leaves it denser, not wider) and the Dry-Acrylic-Wash grain measured   + Clone painting with the brush picked for painting (each brush keeping its own clone size and opacity; a brush that mixes wet, like Oil Pastel, copies too)   + the jitter controls holding what a Procreate brush file asks for, up to 10 (Glimmer scatters its stamps 7.9 as far as a stamp reaches, not the slider's 3)   (eleven patches, inside this file)
 #   + its own app id, "ProCraft fix 2": it installs NEXT TO the ProCraft already on the phone (and next to any
 #     earlier "ProCraft fix"); nothing is replaced, no artwork is touched
 #   + one signing key, the same in every build: each APK from this file installs as an update of the last one
@@ -35,7 +35,7 @@ env:
   RUST_VERSION: "1.99.0"
   NDK_VERSION: "29.0.14206865"
   UPSTREAM_COMMIT: 7f73ab17fabe2b4a536a564c1dbdc702833ee407
-  BUILD_LABEL: "clone-any-brush"
+  BUILD_LABEL: "wider-jitter"
   EXPECTED_CERT_SHA256: "ca1e7af846363446559d3b9d5b23a381ebcabf63668288b6d8d1ce02af11c492"
   VARIANT: ${{ inputs.variant || (endsWith(github.ref_name, '-debug') && 'debug' || 'release') }}
 
@@ -3037,6 +3037,68 @@ jobs:
           XIa5MFbDCR72Xk/oyzpP38VqvILeih2rYeclXUsXWRg8Ej8BF4JPNMuwbCEbR5iWh4c/IZLziSsK
           Qfm4Klj9VeyVPp0ov6XmsMv/AzuvnLrTdQAA
           EOF
+          tr -d '\r' <<'EOF' | base64 -d | gunzip >"$d/11-wider-jitter.patch"
+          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
+          EOF
           tr -d '\r' <<'EOF' | (cd "$d" && sha256sum -c)
           0f5fdd481f886c3367ee5094f76cbb1648f2631f10ec2f0e4e6c60e860a7a7e4  1-memory-fix-and-photo-import.patch
           08c8a9557c1f25f96bbc55458ccdbbead1385bed787978528ae2124589bf518e  2-side-by-side-install.patch
@@ -3048,6 +3110,7 @@ jobs:
           b9711f3790ab96d25b99860872d9122c15b7f3ccc09bf2cd467fbc4a451dae8f  8-latency-probe-undo-joined.patch
           258e350b3c9296486f958bc0bf907ca54bb652343481022dd06758b59d239082  9-oil-pastel-hand-and-dry-acrylic-wash.patch
           1a523ce96a81df98b7ad76bfe2012718f6f5b423e03cd74ed9569a72673bebd0  10-clone-with-any-brush.patch
+          1751f7d1d161ba74ff4e161aae22a2ce33eff52af1dd6dd6ab1ea53e27201567  11-wider-jitter.patch
           EOF
           for p in $(ls "$d"/*.patch | sort -V); do
             echo "== $p"
@@ -3232,7 +3295,7 @@ jobs:
           tag="fix-build-$GITHUB_RUN_NUMBER-$VARIANT"
           gh release create "$tag" --prerelease --target "$GITHUB_SHA" \
             --title "ProCraft fix $VERSION ($VARIANT build $GITHUB_RUN_NUMBER)" \
-            --notes "Tap the .apk below on your phone to download it, then open it to install. It appears as ProCraft fix 2, next to your ProCraft. Every later build signed with this same key installs over it as an update. Built from upstream ProCraft ${UPSTREAM_COMMIT::7} with the memory fixes, the Procreate brush-import reports, the big-canvas memory bounds, Procreate compatibility fidelity, a way to supply the pictures a brush set lacks, and the Procreate GL-* texture library in the brush editor (10 shapes + 9 grains), Procreate behaviours (quick pinch in reverse, 250 undo steps, colour history kept), and a brush-latency probe that writes one line per stroke to the log (Help > Share log) plus one Undo step for a selection that was moved, an Oil Pastel that answers the pen as Procreate Pocket's does (a firmer press leaves it denser, not wider) the Dry-Acrylic-Wash grain measured, and Clone painting with the brush you picked, each brush keeping its own clone size and opacity ($BUILD_LABEL); signed with a fixed debug key (certificate SHA-256 $EXPECTED_CERT_SHA256)." \
+            --notes "Tap the .apk below on your phone to download it, then open it to install. It appears as ProCraft fix 2, next to your ProCraft. Every later build signed with this same key installs over it as an update. Built from upstream ProCraft ${UPSTREAM_COMMIT::7} with the memory fixes, the Procreate brush-import reports, the big-canvas memory bounds, Procreate compatibility fidelity, a way to supply the pictures a brush set lacks, and the Procreate GL-* texture library in the brush editor (10 shapes + 9 grains), Procreate behaviours (quick pinch in reverse, 250 undo steps, colour history kept), and a brush-latency probe that writes one line per stroke to the log (Help > Share log) plus one Undo step for a selection that was moved, an Oil Pastel that answers the pen as Procreate Pocket's does (a firmer press leaves it denser, not wider) the Dry-Acrylic-Wash grain measured, Clone painting with the brush you picked (each brush keeping its own clone size and opacity), and the jitter controls holding what a Procreate brush file asks for, up to 10 (Glimmer scatters its stamps as far as its file says) ($BUILD_LABEL); signed with a fixed debug key (certificate SHA-256 $EXPECTED_CERT_SHA256)." \
             dist/*
 
       - name: Keep the build log
