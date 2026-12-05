@@ -3,7 +3,7 @@
 # straight onto the phone.
 #
 #   upstream ProCraft commit 7f73ab1 (the code the last APK was built from)
-#   + the GPU memory fix, the photo-import fix, Procreate brush-import reports, big-canvas memory bounds, Procreate compatibility fidelity and supplying missing pictures   + the Procreate texture library, and Procreate behaviours (the quick pinch in reverse, 250 undo steps, the colour history kept between runs)   + a brush-latency probe (a line per stroke in the log: Help > Share log) and one Undo step for a selection that was moved   + the Oil Pastel brush answering the pen as Procreate Pocket's does (a firmer press leaves it denser, not wider) and the Dry-Acrylic-Wash grain measured   (nine patches, inside this file)
+#   + the GPU memory fix, the photo-import fix, Procreate brush-import reports, big-canvas memory bounds, Procreate compatibility fidelity and supplying missing pictures   + the Procreate texture library, and Procreate behaviours (the quick pinch in reverse, 250 undo steps, the colour history kept between runs)   + a brush-latency probe (a line per stroke in the log: Help > Share log) and one Undo step for a selection that was moved   + the Oil Pastel brush answering the pen as Procreate Pocket's does (a firmer press leaves it denser, not wider) and the Dry-Acrylic-Wash grain measured   + Clone painting with the brush picked for painting (each brush keeping its own clone size and opacity; a brush that mixes wet, like Oil Pastel, copies too)   (ten patches, inside this file)
 #   + its own app id, "ProCraft fix 2": it installs NEXT TO the ProCraft already on the phone (and next to any
 #     earlier "ProCraft fix"); nothing is replaced, no artwork is touched
 #   + one signing key, the same in every build: each APK from this file installs as an update of the last one
@@ -35,7 +35,7 @@ env:
   RUST_VERSION: "1.99.0"
   NDK_VERSION: "29.0.14206865"
   UPSTREAM_COMMIT: 7f73ab17fabe2b4a536a564c1dbdc702833ee407
-  BUILD_LABEL: "oil-pastel-hand"
+  BUILD_LABEL: "clone-any-brush"
   EXPECTED_CERT_SHA256: "ca1e7af846363446559d3b9d5b23a381ebcabf63668288b6d8d1ce02af11c492"
   VARIANT: ${{ inputs.variant || (endsWith(github.ref_name, '-debug') && 'debug' || 'release') }}
 
@@ -2881,6 +2881,162 @@ jobs:
           Z/X1N6ryOf6HpanOo4PV+Q9qrP8H/zZ8W/B1ng0vaW/tv4spWmjxbUGXAP1tVJFV/g/zUPAUOhsA
           AA==
           EOF
+          tr -d '\r' <<'EOF' | base64 -d | gunzip >"$d/10-clone-with-any-brush.patch"
+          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
+          Qfm4Klj9VeyVPp0ov6XmsMv/AzuvnLrTdQAA
+          EOF
           tr -d '\r' <<'EOF' | (cd "$d" && sha256sum -c)
           0f5fdd481f886c3367ee5094f76cbb1648f2631f10ec2f0e4e6c60e860a7a7e4  1-memory-fix-and-photo-import.patch
           08c8a9557c1f25f96bbc55458ccdbbead1385bed787978528ae2124589bf518e  2-side-by-side-install.patch
@@ -2891,8 +3047,9 @@ jobs:
           2fde3589e1e9b3739a88a73a5eb1acabc5bec2039751c9a4660c931d8373d15c  7-quick-pinch-reverse-undo-250-colour-history.patch
           b9711f3790ab96d25b99860872d9122c15b7f3ccc09bf2cd467fbc4a451dae8f  8-latency-probe-undo-joined.patch
           258e350b3c9296486f958bc0bf907ca54bb652343481022dd06758b59d239082  9-oil-pastel-hand-and-dry-acrylic-wash.patch
+          1a523ce96a81df98b7ad76bfe2012718f6f5b423e03cd74ed9569a72673bebd0  10-clone-with-any-brush.patch
           EOF
-          for p in "$d"/*.patch; do
+          for p in $(ls "$d"/*.patch | sort -V); do
             echo "== $p"
             git apply --check --whitespace=nowarn "$p"
             git apply --whitespace=nowarn "$p"
@@ -3075,7 +3232,7 @@ jobs:
           tag="fix-build-$GITHUB_RUN_NUMBER-$VARIANT"
           gh release create "$tag" --prerelease --target "$GITHUB_SHA" \
             --title "ProCraft fix $VERSION ($VARIANT build $GITHUB_RUN_NUMBER)" \
-            --notes "Tap the .apk below on your phone to download it, then open it to install. It appears as ProCraft fix 2, next to your ProCraft. Every later build signed with this same key installs over it as an update. Built from upstream ProCraft ${UPSTREAM_COMMIT::7} with the memory fixes, the Procreate brush-import reports, the big-canvas memory bounds, Procreate compatibility fidelity, a way to supply the pictures a brush set lacks, and the Procreate GL-* texture library in the brush editor (10 shapes + 9 grains), Procreate behaviours (quick pinch in reverse, 250 undo steps, colour history kept), and a brush-latency probe that writes one line per stroke to the log (Help > Share log) plus one Undo step for a selection that was moved, an Oil Pastel that answers the pen as Procreate Pocket's does (a firmer press leaves it denser, not wider) and the Dry-Acrylic-Wash grain measured ($BUILD_LABEL); signed with a fixed debug key (certificate SHA-256 $EXPECTED_CERT_SHA256)." \
+            --notes "Tap the .apk below on your phone to download it, then open it to install. It appears as ProCraft fix 2, next to your ProCraft. Every later build signed with this same key installs over it as an update. Built from upstream ProCraft ${UPSTREAM_COMMIT::7} with the memory fixes, the Procreate brush-import reports, the big-canvas memory bounds, Procreate compatibility fidelity, a way to supply the pictures a brush set lacks, and the Procreate GL-* texture library in the brush editor (10 shapes + 9 grains), Procreate behaviours (quick pinch in reverse, 250 undo steps, colour history kept), and a brush-latency probe that writes one line per stroke to the log (Help > Share log) plus one Undo step for a selection that was moved, an Oil Pastel that answers the pen as Procreate Pocket's does (a firmer press leaves it denser, not wider) the Dry-Acrylic-Wash grain measured, and Clone painting with the brush you picked, each brush keeping its own clone size and opacity ($BUILD_LABEL); signed with a fixed debug key (certificate SHA-256 $EXPECTED_CERT_SHA256)." \
             dist/*
 
       - name: Keep the build log
