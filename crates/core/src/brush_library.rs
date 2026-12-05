@@ -393,6 +393,8 @@ pub(crate) const RECENT_BRUSHES: usize = 8;
 
 /// The tools in the order [`SavedChoices`] keeps them.
 const TOOLS: [crate::ToolKind; 3] = [crate::ToolKind::Paint, crate::ToolKind::Erase, crate::ToolKind::Smudge];
+/// What [`SavedChoices`] keeps a brush's sliders for cloning under, in the place of a tool's.
+const CLONE_SLIDERS_KEPT: u8 = TOOLS.len() as u8;
 
 /// How many brushes each shipped set had when the library was first kept: a kept library has had
 /// the chance to hold those, and what shipped after them joins it once.
@@ -611,6 +613,7 @@ impl State {
     pub(crate) fn put_library(&mut self, library: Vec<LibrarySet>) {
         self.library = library;
         self.sliders.clear();
+        self.clone_sliders.clear();
         self.move_brush_refs(Some);
     }
 
@@ -619,6 +622,7 @@ impl State {
     pub(crate) fn reset_brush_choices(&mut self) {
         self.set_choices.clear();
         self.sliders.clear();
+        self.clone_sliders.clear();
         self.recent_brushes.clear();
         self.pinned_brushes.clear();
         self.quick_brushes.clear();
@@ -631,6 +635,8 @@ impl State {
         let tool_index = |tool| TOOLS.iter().position(|&t| t == tool).unwrap_or(0) as u8;
         let mut sliders: Vec<_> =
             self.sliders.iter().map(|(&(tool, s, i), v)| (tool_index(tool), s, i, v.size, v.opacity)).collect();
+        // cloning's go in the same list after the tools' (an app that doesn't know them skips them)
+        sliders.extend(self.clone_sliders.iter().map(|(&(s, i), v)| (CLONE_SLIDERS_KEPT, s, i, v.size, v.opacity)));
         sliders.sort_by_key(|&(t, s, i, ..)| (t, s, i));
         let choices = SavedChoices {
             tools: TOOLS.map(|tool| self.brush_ref(tool)),
@@ -728,7 +734,7 @@ impl State {
             author: None,
             reset_point: None,
             notches: Notches::default(),
-            sliders: [None; 3],
+            sliders: [None; 4],
             secondary: None,
             ..b.clone()
         };
@@ -951,6 +957,10 @@ impl State {
         self.sliders = std::mem::take(&mut self.sliders)
             .into_iter()
             .filter_map(|((tool, s, i), v)| f((s, i)).map(|(s, i)| ((tool, s, i), v)))
+            .collect();
+        self.clone_sliders = std::mem::take(&mut self.clone_sliders)
+            .into_iter()
+            .filter_map(|((s, i), v)| f((s, i)).map(|place| (place, v)))
             .collect();
         // the Recent set's brushes follow theirs, those gone leaving it
         for list in [&mut self.recent_brushes, &mut self.pinned_brushes] {
@@ -1572,9 +1582,13 @@ impl CanvasSession {
             }
         }
         for (tool, s, i, size, opacity) in sliders {
-            let Some(&tool) = TOOLS.get(usize::from(tool)) else { continue };
-            if st.holds((s, i)) && size.is_finite() && opacity.is_finite() {
-                let v = crate::Sliders { size: size.clamp(0.0, 1.0), opacity: opacity.clamp(0.0, 1.0) };
+            if !(st.holds((s, i)) && size.is_finite() && opacity.is_finite()) {
+                continue;
+            }
+            let v = crate::Sliders { size: size.clamp(0.0, 1.0), opacity: opacity.clamp(0.0, 1.0) };
+            if tool == CLONE_SLIDERS_KEPT {
+                st.clone_sliders.insert((s, i), v);
+            } else if let Some(&tool) = TOOLS.get(usize::from(tool)) {
                 st.sliders.insert((tool, s, i), v);
             }
         }

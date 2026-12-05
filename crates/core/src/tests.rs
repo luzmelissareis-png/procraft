@@ -3051,11 +3051,13 @@ fn an_adjustment_painted_on_and_clone() {
     assert_eq!(pixel(&s, 30, 50), [0, 0, 0, 255]);
     s.undo();
     assert_eq!(pixel(&s, 30, 50), [255, 0, 0, 255]);
-    // clone the red 40 to the right
+    // clone the red 40 to the right, with the soft airbrush (cloning paints with the paint brush)
+    assert!(s.select_brush(3, 0));
     assert!(s.clone_begin());
+    s.set_brush_size(0.3);
     s.clone_source(30.0, 50.0);
     assert_eq!(pixel(&s, 70, 50), [255, 255, 255, 255]);
-    // the clone brush is the soft airbrush: a dab copies some of it
+    // the soft airbrush: a dab copies some of it
     s.stroke_begin(PointerKind::Finger, vec![sample(70.0, 50.0, 0.0)]);
     s.stroke_end(vec![]);
     let cloned = pixel(&s, 70, 50);
@@ -3090,6 +3092,110 @@ fn an_adjustment_painted_on_and_clone() {
     s.adjust_end(true);
     s.undo();
     assert!(pixel(&s, 70, 60)[1] > both[1] && pixel(&s, 70, 60)[1] < 255, "{:?}", pixel(&s, 70, 60));
+}
+
+#[test]
+fn cloning_paints_with_the_brush_picked_for_painting() {
+    // the red dab cloned 40 to the right, with the brush painting has (a pen) and with the soft airbrush
+    let dab = |brush: Option<(u32, u32)>| -> Option<[u8; 4]> {
+        let s = session(100, 100)?;
+        s.set_brush_size(0.4);
+        s.set_color(1.0, 0.0, 0.0);
+        s.stroke_begin(PointerKind::Finger, vec![sample(30.0, 50.0, 0.0)]);
+        s.stroke_end(vec![]);
+        if let Some((set, index)) = brush {
+            assert!(s.select_brush(set, index));
+        }
+        assert!(s.clone_begin());
+        s.set_brush_size(0.3);
+        s.set_brush_opacity(1.0);
+        s.clone_source(30.0, 50.0);
+        s.stroke_begin(PointerKind::Finger, vec![sample(70.0, 50.0, 0.0)]);
+        s.stroke_end(vec![]);
+        Some(pixel(&s, 70, 50))
+    };
+    let (Some(pen), Some(soft)) = (dab(None), dab(Some((3, 0)))) else { return };
+    // the pen takes all of it, the soft airbrush only some
+    assert_eq!(pen, [255, 0, 0, 255], "the paint brush's dab");
+    assert!(soft[0] == 255 && soft[1] > 0 && soft[1] < 250, "the soft airbrush's dab {soft:?}");
+}
+
+#[test]
+fn each_brush_keeps_its_own_sliders_for_cloning() {
+    let Some(s) = session(64, 64) else { return };
+    let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5;
+    let shown = |s: &CanvasSession| (s.info().size, s.info().opacity);
+    // painting with brush 0 at a size of its own
+    assert!(s.select_brush(0, 0));
+    s.set_brush_size(0.55);
+    let painting = shown(&s);
+    // cloning with it starts at its own start (not painting's), and moved, stays where it is put
+    assert!(s.clone_begin());
+    assert!(!near(shown(&s), (0.55, painting.1)) || painting.0 == shown(&s).0, "starts apart from painting's");
+    s.set_brush_size(0.8);
+    s.set_brush_opacity(0.5);
+    // another brush picked while cloning has sliders of its own for it
+    assert!(s.select_brush(3, 0));
+    assert!(!near(shown(&s), (0.8, 0.5)), "{:?}", shown(&s));
+    s.set_brush_size(0.2);
+    s.set_brush_opacity(0.9);
+    // and the first has its own where they were left
+    assert!(s.select_brush(0, 0));
+    assert!(near(shown(&s), (0.8, 0.5)), "{:?}", shown(&s));
+    assert!(s.select_brush(3, 0));
+    assert!(near(shown(&s), (0.2, 0.9)), "{:?}", shown(&s));
+    // painting's are not touched by any of it
+    s.adjust_end(false);
+    assert!(s.select_brush(0, 0));
+    assert!(near(shown(&s), painting), "{:?} {painting:?}", shown(&s));
+    // and cloning again, they are as they were left
+    assert!(s.clone_begin());
+    assert!(near(shown(&s), (0.8, 0.5)), "{:?}", shown(&s));
+}
+
+#[test]
+fn a_brushs_sliders_for_cloning_are_written_with_it_and_kept_between_sessions() {
+    use procraft_engine::{brush::Notches, brushfile};
+    let Some(s) = session(64, 64) else { return };
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    assert!(s.select_brush(3, 0));
+    assert!(s.clone_begin());
+    s.set_brush_size(0.35);
+    s.set_brush_opacity(0.65);
+    s.adjust_end(false);
+    // written with the brush's file; a brush never cloned with has none
+    let file = brushfile::read(&s.brush_as_file(3, 0).unwrap()).unwrap();
+    let [size, opacity] = file.sliders[Notches::CLONE_SLIDERS].expect("cloning's sliders are written");
+    assert!(near(size, 0.35) && near(opacity, 0.65), "{size} {opacity}");
+    let other = brushfile::read(&s.brush_as_file(0, 0).unwrap()).unwrap();
+    assert_eq!(other.sliders[Notches::CLONE_SLIDERS], None);
+    // kept between sessions with the choices (and an app that doesn't know them reads past them)
+    let (library, choices) = (s.saved_brush_library(), s.saved_brush_choices());
+    let Some(t) = session(64, 64) else { return };
+    assert!(t.load_brush_library(library));
+    assert!(t.load_brush_choices(choices));
+    assert!(t.select_brush(3, 0));
+    assert!(t.clone_begin());
+    assert!(near(t.info().size, 0.35) && near(t.info().opacity, 0.65), "{} {}", t.info().size, t.info().opacity);
+    // a brush file that has them gives the start the first time it is cloned with
+    let mut brush = procraft_engine::brush::Brush::round_pen();
+    brush.name = "Cloned".to_owned();
+    brush.sliders[Notches::CLONE_SLIDERS] = Some([0.45, 0.85]);
+    let pictures = procraft_engine::brushfile::Pictures {
+        shape_png: b"shape",
+        grain_png: None,
+        metallic_png: None,
+        roughness_png: None,
+        thumbnail_png: b"thumb",
+        author_png: None,
+        signature_png: None,
+        secondary: None,
+    };
+    let imported = s.import_brushes(brushfile::write(&brush, "", &pictures)).unwrap();
+    s.adjust_end(false);
+    assert!(s.select_brush(imported, 0));
+    assert!(s.clone_begin());
+    assert!(near(s.info().size, 0.45) && near(s.info().opacity, 0.85), "{} {}", s.info().size, s.info().opacity);
 }
 
 #[test]
@@ -5896,7 +6002,7 @@ fn a_brush_files_sliders_start_where_it_left_them_and_go_back_out() {
         signature_png: None,
         secondary: None,
     };
-    let sliders = [Some([0.2, 0.6]), None, Some([0.7, 0.4])];
+    let sliders = [Some([0.2, 0.6]), None, Some([0.7, 0.4]), None];
     let file = brushfile::write(&Brush { name: "Sliders".to_owned(), sliders, ..Brush::round_pen() }, "", &pictures);
     let set = s.import_brushes(file).unwrap();
     // kept with the library until it is picked
@@ -5904,14 +6010,14 @@ fn a_brush_files_sliders_start_where_it_left_them_and_go_back_out() {
     assert!(t.load_brush_library(s.saved_brush_library()));
     let kept = t.shared.lock().library[set as usize].brushes[0].sliders;
     let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
-    let same = |a: [Option<[f32; 2]>; 3], b: [Option<[f32; 2]>; 3]| {
+    let same = |a: [Option<[f32; 2]>; 4], b: [Option<[f32; 2]>; 4]| {
         a.iter().zip(&b).all(|(a, b)| match (a, b) {
             (Some(a), Some(b)) => near(a[0], b[0]) && near(a[1], b[1]),
             (a, b) => a.is_none() && b.is_none(),
         })
     };
     // (written out, smudging's where it starts: its preview size, fully opaque)
-    assert!(same([kept[0], None, kept[2]], sliders) && kept[1].is_some_and(|s| s[1] == 1.0), "{kept:?}");
+    assert!(same([kept[0], None, kept[2], kept[3]], sliders) && kept[1].is_some_and(|s| s[1] == 1.0), "{kept:?}");
     // each tool's sliders start where the file left them
     for (tool, size, opacity) in [(ToolKind::Paint, 0.2, 0.6), (ToolKind::Erase, 0.7, 0.4)] {
         s.set_tool(tool);
@@ -5922,7 +6028,10 @@ fn a_brush_files_sliders_start_where_it_left_them_and_go_back_out() {
     // moved, they are written out where they stand; smudging's where it starts (fully opaque)
     s.set_brush_size(0.5);
     let out = brushfile::read(&s.brush_as_file(set, 0).unwrap()).unwrap();
-    let [paint, smudge, erase] = out.sliders.map(Option::unwrap);
+    let [paint, smudge, erase, cloning] = out.sliders;
+    let [paint, smudge, erase] = [paint, smudge, erase].map(Option::unwrap);
+    // (cloning's were never set: a file with none)
+    assert!(cloning.is_none(), "{:?}", out.sliders);
     assert!(near(paint[0], 0.2) && near(paint[1], 0.6) && near(smudge[1], 1.0), "{:?}", out.sliders);
     assert!(near(erase[0], 0.5) && near(erase[1], 0.4), "{:?}", out.sliders);
 }
@@ -7849,7 +7958,7 @@ fn a_corpus_of_real_brush_files_imports_draws_and_round_trips() {
 
 /// Whether the sliders' places `a` came back as `b` (written out, those not given come back where
 /// they start).
-fn sliders_kept(a: &[Option<[f32; 2]>; 3], b: &[Option<[f32; 2]>; 3]) -> bool {
+fn sliders_kept(a: &[Option<[f32; 2]>; 4], b: &[Option<[f32; 2]>; 4]) -> bool {
     a.iter().zip(b).all(|(a, b)| match (a, b) {
         (None, _) => true,
         (Some(a), Some(b)) => a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4),

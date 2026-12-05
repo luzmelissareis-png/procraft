@@ -603,10 +603,11 @@ pub struct Brush {
     pub extra: BTreeMap<String, f32>,
     /// Values saved on the side sliders while this brush is in use, shown there as notches.
     pub notches: Notches,
-    /// Where its size and opacity sliders stand for painting, smudging and erasing (slider places
-    /// 0..1, kept as [`Notches::tool`] says), as its file brought them: a tool's start there when
-    /// the brush is first picked for it. None: at its preview size, fully opaque.
-    pub sliders: [Option<[f32; 2]>; 3],
+    /// Where its size and opacity sliders stand for painting, smudging, erasing and cloning (slider
+    /// places 0..1, kept as [`Notches::tool`] says, and cloning's at [`Notches::CLONE_SLIDERS`]),
+    /// as its file brought them: a tool's start there when the brush is first picked for it.
+    /// None: at its preview size, fully opaque.
+    pub sliders: [Option<[f32; 2]>; 4],
     /// Its preview as its file brought it (PNG), shown in place of a drawn one until the brush is
     /// changed.
     pub thumbnail: Option<std::sync::Arc<[u8]>>,
@@ -747,6 +748,9 @@ impl Notches {
     pub const MOST: usize = 4;
     /// How near a value (of the slider's length) is on a notch, and is pulled onto it.
     pub const NEAR: f32 = 0.04;
+    /// Where a brush keeps the sliders it is cloned with: after painting's, smudging's and
+    /// erasing's ([`Brush::sliders`]; cloning has no notches).
+    pub const CLONE_SLIDERS: usize = 3;
 
     /// Where a tool's notches are kept: 0 painting, 1 smudging, 2 erasing.
     pub fn tool(painting: bool, smudging: bool) -> usize {
@@ -835,7 +839,7 @@ impl Brush {
             rendering: Rendering::BuildUp,
             extra: BTreeMap::new(),
             notches: Notches::default(),
-            sliders: [None; 3],
+            sliders: [None; 4],
             thumbnail: None,
             author: None,
             reset_point: None,

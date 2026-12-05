@@ -168,24 +168,19 @@ const NOISE_TURBULENCE: f32 = 0.7;
 const BLOOM_SIZE: f32 = 0.3;
 const BLOOM_BURN: f32 = 0.35;
 const BLOOM_THRESHOLD: f32 = 0.5;
-/// The (set, brush) cloning paints with: the soft airbrush.
-const CLONE_BRUSH: (usize, usize) = (3, 0);
 /// How far (points) a motion blur's drag goes for its whole amount, and the blur that is (canvas
 /// pixels).
 pub(crate) const MOTION_DRAG_PT: f32 = 500.0;
 const MOTION_LENGTH_PX: f32 = 256.0;
 
 impl State {
-    /// A stroke that paints the adjustment on, with the paint brush (white into the mask). Cloning,
-    /// the first stroke fixes how far from the source it copies.
+    /// A stroke that paints the adjustment on, with the paint brush (white into the mask), at the
+    /// sliders shown: cloning's own for that brush while cloning. Cloning, the first stroke fixes
+    /// how far from the source it copies.
     pub(crate) fn pencil_stroke(&mut self, pointer: PointerKind, samples: &[PenSample]) {
         let current = self.doc.current();
         let sliders = self.shown_sliders();
-        let brush = if self.cloning {
-            self.shipped.get(CLONE_BRUSH.0).and_then(|s| s.brushes.get(CLONE_BRUSH.1)).unwrap_or(&self.fallback).clone()
-        } else {
-            self.brush(ToolKind::Paint).clone()
-        };
+        let brush = self.brush(ToolKind::Paint).clone();
         self.strokes = self.strokes.wrapping_add(1);
         let seed = self.strokes.wrapping_mul(0x9e37_79b9);
         let mut builder = StrokeBuilder::with_seed(brush.clone(), brush.diameter(sliders.size), pointer.into(), seed)

@@ -40,9 +40,9 @@ pub struct BrushFile {
     /// What it paints a model's metalness and roughness through.
     pub metallic: Texture,
     pub roughness: Texture,
-    /// Where its size and opacity sliders stand for painting, smudging and erasing (slider
-    /// places 0..1), where the file says.
-    pub sliders: [Option<[f32; 2]>; 3],
+    /// Where its size and opacity sliders stand for painting, smudging, erasing and cloning
+    /// (slider places 0..1), where the file says.
+    pub sliders: [Option<[f32; 2]>; 4],
     /// The sliders' notches for painting, smudging and erasing.
     pub notches: Notches,
     /// Its preview (`QuickLook/Thumbnail.png`), if it has one.
@@ -1238,10 +1238,15 @@ pub struct Pictures<'a> {
 }
 
 /// Where a brush's folder keeps its author's picture and signature.
-/// The keys of the size and opacity sliders' places for painting, smudging and erasing (the size as
-/// the size it sets: its place to the power of its curve).
-const SLIDERS: [(&str, &str); 3] =
-    [("paintSize", "paintOpacity"), ("smudgeSize", "smudgeOpacity"), ("eraseSize", "eraseOpacity")];
+/// The keys of the size and opacity sliders' places for painting, smudging, erasing and cloning
+/// (the size as the size it sets: its place to the power of its curve). Only the first three are
+/// in every brush file; a brush that has not been cloned with has no clone keys.
+const SLIDERS: [(&str, &str); 4] = [
+    ("paintSize", "paintOpacity"),
+    ("smudgeSize", "smudgeOpacity"),
+    ("eraseSize", "eraseOpacity"),
+    ("cloneSize", "cloneOpacity"),
+];
 
 const AUTHOR_PICTURE: &str = "AuthorPicture/AuthorPicture.png";
 /// Where a brush's folder keeps the brush engine that draws it, and its data for it.
@@ -1426,7 +1431,12 @@ fn add_brush(zip: &mut ZipWriter, prefix: &str, brush: &Brush, author: &str, pic
     }
     // where its sliders stand: as kept, else where they start (its preview size, fully opaque)
     let start = [brush.setting("preview_size").clamp(0.0, 1.0).powf(1.0 / SIZE_CURVE), 1.0];
-    for ((size, opacity), slider) in SLIDERS.iter().zip(brush.sliders) {
+    for (at, ((size, opacity), slider)) in SLIDERS.iter().zip(brush.sliders).enumerate() {
+        // cloning's are written once they were set: a brush never cloned with has none, as a file
+        // made without them
+        if at == crate::brush::Notches::CLONE_SLIDERS && slider.is_none() {
+            continue;
+        }
         let [place, alpha] = slider.unwrap_or(start);
         put(size, Value::Real(f64::from(place.clamp(0.0, 1.0).powf(SIZE_CURVE))));
         put(opacity, Value::Real(f64::from(alpha.clamp(0.0, 1.0))));
@@ -2662,6 +2672,37 @@ mod tests {
         }
         // (a good many controls have an end, so the loop was no empty one)
         assert!(past > 100, "{past}");
+    }
+
+    #[test]
+    fn a_brush_file_holds_where_its_sliders_stand_for_cloning_once_they_were_set() {
+        use crate::brush::Notches;
+        let at = Notches::CLONE_SLIDERS;
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        // a brush never cloned with: its file has no clone keys, and none are read or carried
+        let (file, _) = sample_set();
+        let plain = read_in(&ZipReader::new(&file).unwrap(), "BRUSH-0/").unwrap();
+        assert_eq!(plain.sliders[at], None);
+        assert!(plain.carried.iter().all(|(k, _)| !k.starts_with("clone")), "{:?}", plain.carried);
+        // a file that has them (Procreate's newer brushes do): read as the sliders' places, so not carried
+        let with = with_added_settings(&file, |_, fields| {
+            fields.push(("cloneSize".to_owned(), Value::Real(0.25)));
+            fields.push(("cloneOpacity".to_owned(), Value::Real(0.75)));
+        });
+        let read_with = read_in(&ZipReader::new(&with).unwrap(), "BRUSH-0/").unwrap();
+        let [place, opacity] = read_with.sliders[at].expect("cloning's sliders");
+        assert!(near(place.powf(SIZE_CURVE), 0.25) && near(opacity, 0.75), "{place} {opacity}");
+        assert!(read_with.carried.iter().all(|(k, _)| !k.starts_with("clone")), "{:?}", read_with.carried);
+        assert!(read_with.unread.is_empty(), "{:?}", read_with.unread);
+        // a brush holding them writes them out, and they read back where they were
+        let brush = Brush { sliders: read_with.sliders, ..Brush::round_pen() };
+        let back = read_in(&ZipReader::new(&write(&brush, "", &plain_pictures())).unwrap(), "").unwrap();
+        let [place_back, opacity_back] = back.sliders[at].expect("written out");
+        assert!(near(place_back, place) && near(opacity_back, opacity), "{place_back} {opacity_back}");
+        // one never set writes none (no start made up), while painting's, smudging's and erasing's always are
+        let none = read_in(&ZipReader::new(&write(&Brush::round_pen(), "", &plain_pictures())).unwrap(), "").unwrap();
+        assert_eq!(none.sliders[at], None);
+        assert!(none.sliders[..at].iter().all(Option::is_some));
     }
 
     /// The number a file value holds.

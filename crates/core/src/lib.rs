@@ -301,6 +301,20 @@ pub(crate) fn starting_sliders_of(brush: &Brush, tool: ToolKind) -> Sliders {
     if let Some(&Some([size, opacity])) = brush.sliders.get(brushes::notch_tool(tool)) {
         return Sliders { size, opacity };
     }
+    preview_sliders(brush)
+}
+
+/// Where `brush`'s sliders start for cloning with it: where its file left them for cloning (not
+/// painting's), else at the size its preview shows it, full opacity.
+pub(crate) fn starting_clone_sliders_of(brush: &Brush) -> Sliders {
+    if let Some(&Some([size, opacity])) = brush.sliders.get(procraft_engine::brush::Notches::CLONE_SLIDERS) {
+        return Sliders { size, opacity };
+    }
+    preview_sliders(brush)
+}
+
+/// The sliders at the size `brush`'s preview shows it, full opacity.
+fn preview_sliders(brush: &Brush) -> Sliders {
     let curve = procraft_engine::brush::SIZE_CURVE;
     let size = brush.setting("preview_size").clamp(0.0, 1.0).powf(1.0 / curve);
     Sliders { size, ..DEFAULT_SLIDERS }
@@ -717,8 +731,9 @@ pub(crate) struct State {
     cloning: bool,
     /// Leaving an adjustment makes the steps made in it (Pencil and clone strokes) one.
     simplified_undos: bool,
-    /// The clone brush's sliders (it is the soft airbrush).
-    clone_sliders: Sliders,
+    /// Where each brush's sliders stand for cloning with it (cloning paints with the paint brush;
+    /// a brush not in here starts where its file left them, else at its preview size).
+    clone_sliders: HashMap<(usize, usize), Sliders>,
     clone_source: Option<Vec2>,
     clone_offset: Option<Vec2>,
     /// The selection before the feather popover softened it, and the room its feathering works
@@ -1031,14 +1046,22 @@ impl State {
                 *kept = Some([s.size, s.opacity]);
             }
         }
+        if let (Some(s), Some(kept)) =
+            (self.clone_sliders.get(&(set, index)), brush.sliders.get_mut(procraft_engine::brush::Notches::CLONE_SLIDERS))
+        {
+            *kept = Some([s.size, s.opacity]);
+        }
         brush
     }
 
-    /// The sliders the side bar shows: the clone brush's while cloning, the paint brush's while
-    /// an adjustment is painted on, else the tool's.
+    /// The sliders the side bar shows: the paint brush's for cloning while cloning, the paint
+    /// brush's while an adjustment is painted on, else the tool's.
     fn shown_sliders(&self) -> Sliders {
         if self.cloning {
             self.clone_sliders
+                .get(&self.brush_ref(ToolKind::Paint))
+                .copied()
+                .unwrap_or_else(|| starting_clone_sliders_of(self.brush(ToolKind::Paint)))
         } else {
             self.sliders(if self.pencil { ToolKind::Paint } else { self.tool })
         }
@@ -1046,7 +1069,9 @@ impl State {
 
     fn sliders_mut(&mut self) -> &mut Sliders {
         if self.cloning {
-            return &mut self.clone_sliders;
+            let place = self.brush_ref(ToolKind::Paint);
+            let start = starting_clone_sliders_of(self.brush(ToolKind::Paint));
+            return self.clone_sliders.entry(place).or_insert(start);
         }
         let tool = if self.pencil { ToolKind::Paint } else { self.tool };
         let (set, index) = self.brush_ref(tool);
@@ -1675,7 +1700,7 @@ impl CanvasSession {
             pencil: false,
             cloning: false,
             simplified_undos: true,
-            clone_sliders: DEFAULT_SLIDERS,
+            clone_sliders: HashMap::new(),
             clone_source: None,
             clone_offset: None,
             last_drag: None,
