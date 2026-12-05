@@ -326,6 +326,11 @@ impl Brush {
                 self.extra.insert(key.to_owned(), value.round().clamp(0.0, GRAIN_LINEAR_HEIGHT as f32));
             }
             "flow" => self.flow = unit.powf(FLOW_POWER),
+            // the lateral and linear jitter reach past the studio's slider (its end is the control's 1),
+            // up to the most a file's number holds
+            "jitter_lateral" | "jitter_linear" => {
+                self.extra.insert(key.to_owned(), value.clamp(-1.0, crate::stroke::jitter_control_most()));
+            }
             "jitter_size" => self.shape.size_jitter = unit,
             "jitter_opacity" => self.shape.opacity_jitter = unit,
             "pressure_size" => self.pressure_size = both,

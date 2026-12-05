@@ -385,6 +385,17 @@ pub const LEAST_ROUNDNESS: f32 = 0.05;
 /// this; each moves a stamp up to that many times half its diagonal (plus a pixel).
 pub const JITTER_FILE_SCALE: f32 = 3.0;
 
+/// The most a brush file's jitter may be for the controls to hold it whole: the studio's slider ends
+/// at [`JITTER_FILE_SCALE`], but brushes ask for more (Procreate Pocket's Glimmer asks for 7.9), and
+/// a jitter is only a multiple of the stamp's reach, so the controls go on to here.
+pub const JITTER_FILE_MOST: f32 = 10.0;
+
+/// The most the lateral and linear jitter controls hold: the control whose file number is
+/// [`JITTER_FILE_MOST`] (the studio's slider reads the controls up to 1, its end, as 0 to 100%).
+pub fn jitter_control_most() -> f32 {
+    (JITTER_FILE_MOST / JITTER_FILE_SCALE).powf(1.0 / 2.2)
+}
+
 /// The brush's controls the builder reads beyond its own fields (see `studio`), read once.
 #[derive(Clone, Copy, Debug, Default)]
 struct Extras {
@@ -495,11 +506,13 @@ impl Extras {
     fn of(b: &Brush) -> Extras {
         let unit = |k: &str| b.setting(k).clamp(0.0, 1.0);
         let both = |k: &str| b.setting(k).clamp(-1.0, 1.0);
+        // the jitters reach past the studio's slider
+        let jitter = |k: &str| b.setting(k).clamp(0.0, jitter_control_most());
         let switch = |k: &str| (b.setting(k) >= 0.5).then(|| unit(&format!("{k}_angle")));
         Extras {
             spacing_jitter: unit("spacing_jitter"),
-            jitter_lateral: unit("jitter_lateral"),
-            jitter_linear: unit("jitter_linear"),
+            jitter_lateral: jitter("jitter_lateral"),
+            jitter_linear: jitter("jitter_linear"),
             falloff: unit("falloff"),
             count_jitter: unit("count_jitter"),
             pressure_roundness: both("pressure_roundness"),
@@ -3708,6 +3721,28 @@ mod tests {
         assert!(thrown > 2.0 * last.distance, "{thrown} {}", last.distance);
         assert!(stamps.windows(2).all(|p| p[1].distance >= p[0].distance));
         assert!(last.distance <= 200.0, "{}", last.distance);
+    }
+
+    #[test]
+    fn jitter_goes_as_far_as_a_file_asks_up_to_the_most_the_controls_hold() {
+        // the control as a file's number: 3 x the control^2.2
+        let control = |file: f32| (file / JITTER_FILE_SCALE).powf(1.0 / 2.2);
+        // how far from the line (y = 50) a long stroke throws its stamps
+        let thrown = |file: f32| {
+            let mut brush = plain();
+            brush.set_setting("jitter_lateral", control(file));
+            let stamps = StrokeBuilder::new(brush, 10.0, Pointer::Stylus).add(&line(400, 4000.0));
+            stamps.iter().map(|s| (s.center.y - 50.0).abs()).fold(0.0f32, f32::max)
+        };
+        let reach = 10.0 / crate::brushfile::ROUND_TIP_SHARE * 0.5 * std::f32::consts::SQRT_2 + 1.0;
+        // Procreate Pocket's Glimmer asks for 7.929: its stamps go past the 3 the studio's slider ends at,
+        // and no further than the file's number says
+        let glimmer = thrown(7.929);
+        assert!(glimmer > 3.0 * reach, "{glimmer} is no further than the slider's end ({})", 3.0 * reach);
+        assert!(glimmer <= 7.929 * reach + 1e-3, "{glimmer}");
+        // a file asking for more than the controls hold gets what they hold
+        let most = thrown(40.0);
+        assert!(most > 3.0 * reach && most <= JITTER_FILE_MOST * reach + 1e-3, "{most}");
     }
 
     #[test]

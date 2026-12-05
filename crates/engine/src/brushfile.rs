@@ -2636,11 +2636,12 @@ mod tests {
     #[test]
     fn a_number_past_the_end_of_its_control_is_told_of_and_the_ends_themselves_are_not() {
         // jitter: the file's number is 3 x the control^2.2, so a control of 2 (200%) is 13.78 in the file
-        // and the control's end (1) is 3
+        // and the control's end (1.73) is 10
         let held = held_at_the_end("jitter_lateral", 2.0).expect("past the end");
         assert_eq!(held.key, "plotJitter");
         assert!((held.file - 3.0 * 2f64.powf(2.2)).abs() < 1e-3, "{held:?}");
-        assert!((held.held - 3.0).abs() < 1e-3, "{held:?}");
+        assert!((held.held - f64::from(crate::stroke::JITTER_FILE_MOST)).abs() < 1e-3, "{held:?}");
+        // the studio's slider end (1) is held no more
         assert!(held_at_the_end("jitter_lateral", 1.0).is_none());
         assert!(held_at_the_end("jitter_lateral", 0.0).is_none());
         // a choice, and a control no file has, have no end of this kind
@@ -2703,6 +2704,41 @@ mod tests {
         let none = read_in(&ZipReader::new(&write(&Brush::round_pen(), "", &plain_pictures())).unwrap(), "").unwrap();
         assert_eq!(none.sliders[at], None);
         assert!(none.sliders[..at].iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn a_jitter_past_the_sliders_end_is_kept_whole_up_to_what_the_controls_hold() {
+        let file_of = |c: f32| 3.0 * c.powf(2.2);
+        let get = |f: &BrushFile, k: &str| f.settings.iter().rev().find(|(key, _)| key == k).map(|(_, v)| *v);
+        let (file, _) = sample_set();
+        // Procreate Pocket's Glimmer asks for 7.929 in both, where the studio's slider ends at 3
+        let with = with_added_settings(&file, |_, fields| {
+            fields.retain(|(k, _)| k != "plotJitter" && k != "plotJitterLongitudinal");
+            fields.push(("plotJitter".to_owned(), Value::Real(7.929)));
+            fields.push(("plotJitterLongitudinal".to_owned(), Value::Real(7.929)));
+        });
+        let read_with = read_in(&ZipReader::new(&with).unwrap(), "BRUSH-0/").unwrap();
+        let control = get(&read_with, "jitter_lateral").expect("the lateral jitter");
+        assert!(control > 1.0 && (file_of(control) - 7.929).abs() < 1e-2, "{control}");
+        // the brush made of it holds that, where it was held at the slider's end (1) before
+        let mut brush = Brush::round_pen();
+        brush.set_settings(read_with.settings.iter().map(|(k, v)| (k.as_str(), *v)));
+        for key in ["jitter_lateral", "jitter_linear"] {
+            assert!((file_of(brush.setting(key)) - 7.929).abs() < 1e-2, "{key} {}", brush.setting(key));
+            assert!(held_at_the_end(key, brush.setting(key)).is_none(), "{key}");
+        }
+        // written out, it is the file's number again
+        let back = read_in(&ZipReader::new(&write(&brush, "", &plain_pictures())).unwrap(), "").unwrap();
+        for key in ["jitter_lateral", "jitter_linear"] {
+            let c = get(&back, key).expect("written out");
+            assert!((file_of(c) - 7.929).abs() < 1e-2, "{key} {c}");
+        }
+        // what the controls do not hold is held at their end (the file's 10), and told of
+        let mut past = Brush::round_pen();
+        past.set_setting("jitter_lateral", 3.0);
+        assert!((file_of(past.setting("jitter_lateral")) - crate::stroke::JITTER_FILE_MOST).abs() < 1e-2);
+        let held = held_at_the_end("jitter_lateral", 3.0).expect("past the end");
+        assert!((held.held - 10.0).abs() < 1e-3 && held.file > 30.0, "{held:?}");
     }
 
     /// The number a file value holds.
