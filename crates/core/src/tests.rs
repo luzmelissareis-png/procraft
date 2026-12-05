@@ -16313,3 +16313,36 @@ fn probe_clone_with_oil_pastel_variants() {
         eprintln!("probe clone oil | {name:18} | copied {copied} px");
     }
 }
+
+/// What a brush set's files give for cloning once imported: how many brushes carry sliders of their
+/// own for it, a few as they stand, and what Clone shows for them. BRUSH_SET names the set.
+#[test]
+#[ignore]
+fn probe_clone_sliders_of_a_brush_set() {
+    use procraft_engine::{brush::Notches, brushfile};
+    let path = std::env::var("BRUSH_SET").expect("BRUSH_SET must name the brush set");
+    let Some(s) = session(64, 64) else { return };
+    let set = s.import_any_brushes(std::fs::read(&path).unwrap(), Some("set.brushset".into()), 0).unwrap();
+    let library = s.brush_library();
+    let (mut total, mut with, mut shown) = (0, 0, 0);
+    for b in &library[set as usize].brushes {
+        total += 1;
+        let Some(file) = s.brush_as_file(set, b.index) else { continue };
+        let Some(read) = brushfile::read(&file) else { continue };
+        if let Some([size, opacity]) = read.sliders[Notches::CLONE_SLIDERS] {
+            with += 1;
+            if shown < 8 {
+                assert!(s.select_brush(set, b.index));
+                assert!(s.clone_begin());
+                let info = s.info();
+                s.adjust_end(false);
+                eprintln!(
+                    "probe set clone | {:20} | file size {size:.3} opacity {opacity:.3} | Clone shows size {:.3} opacity {:.3}",
+                    b.name, info.size, info.opacity
+                );
+                shown += 1;
+            }
+        }
+    }
+    eprintln!("probe set clone | {with} of {total} brushes carry sliders of their own for cloning");
+}
