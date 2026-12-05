@@ -3121,6 +3121,33 @@ fn cloning_paints_with_the_brush_picked_for_painting() {
 }
 
 #[test]
+fn cloning_copies_with_a_brush_that_mixes_wet() {
+    // Oil Pastel mixes what it lays with what is under it. Painted into a clone's mask, where there is
+    // nothing under it, its stroke went the way of wet paint, into the layer's own pass, and the mask
+    // stayed empty: nothing was copied
+    const W: usize = 300;
+    let Some(s) = session(W as u32, W as u32) else { return };
+    assert!(probe_pick(&s, "Round Pen"));
+    s.set_brush_size(0.5);
+    s.set_color(0.9, 0.1, 0.1);
+    stroke_line(&s, (40.0, 80.0), (260.0, 80.0));
+    assert!(probe_pick(&s, "Oil Pastel"));
+    assert!(s.clone_begin());
+    s.set_brush_size(0.5);
+    s.set_brush_opacity(1.0);
+    s.clone_source(150.0, 80.0);
+    stroke_line(&s, (50.0, 200.0), (250.0, 200.0));
+    s.adjust_end(true);
+    let rgba = probe_composite(&s);
+    // what the bar left below row 150 (the bar itself lies above it), and none of it white
+    let copied = rgba.chunks_exact(4).enumerate().filter(|(i, p)| i / W >= 150 && (p[1] < 235 || p[2] < 235)).count();
+    assert!(copied > 500, "Oil Pastel copied {copied} px");
+    // red, as the bar it copied
+    let reddish = rgba.chunks_exact(4).enumerate().filter(|(i, p)| i / W >= 150 && p[0] > 200 && p[1] < 180).count();
+    assert!(reddish > 200, "{reddish} px of the copy are red");
+}
+
+#[test]
 fn each_brush_keeps_its_own_sliders_for_cloning() {
     let Some(s) = session(64, 64) else { return };
     let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5;

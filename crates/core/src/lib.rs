@@ -1046,9 +1046,10 @@ impl State {
                 *kept = Some([s.size, s.opacity]);
             }
         }
-        if let (Some(s), Some(kept)) =
-            (self.clone_sliders.get(&(set, index)), brush.sliders.get_mut(procraft_engine::brush::Notches::CLONE_SLIDERS))
-        {
+        if let (Some(s), Some(kept)) = (
+            self.clone_sliders.get(&(set, index)),
+            brush.sliders.get_mut(procraft_engine::brush::Notches::CLONE_SLIDERS),
+        ) {
             *kept = Some([s.size, s.opacity]);
         }
         brush

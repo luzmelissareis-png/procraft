@@ -287,6 +287,14 @@ impl StrokeStyle {
         }
     }
 
+    /// The style as paint laid into the mask of an adjustment (a clone, a blur and the like painted
+    /// on): coverage only, so dry whatever wet mix the brush has, and never laid in place. A mask
+    /// has no paint under it to mix with; a stroke taking the wet or in-place way would go to the
+    /// layer's own pass and leave the mask empty.
+    pub fn as_mask(self) -> StrokeStyle {
+        StrokeStyle { laid_in_place: false, ..self.dry() }
+    }
+
     /// Whether the stroke paints its layer as it goes: wet paint, or dry paint laid in place.
     fn paints_in_place(&self) -> bool {
         self.tool == StrokeTool::Paint && (self.wet_pull.is_some() || self.laid_in_place)
@@ -12330,6 +12338,34 @@ mod tests {
         assert_eq!(StrokeStyle::new(StrokeTool::Smudge, [0.0; 3], 1.0).pull, 0.75);
         brush.set_setting("smudge_pull", 0.3);
         assert_eq!(style(&brush), 0.3);
+    }
+
+    #[test]
+    fn a_style_for_a_mask_is_dry_and_never_laid_in_place() {
+        let wet = StrokeStyle {
+            wet_pull: Some(0.4),
+            wet_from_before: true,
+            laid_in_place: true,
+            load: 0.3,
+            dilution: 0.2,
+            attack: 0.5,
+            blur: 0.4,
+            ..StrokeStyle::new(StrokeTool::Paint, [1.0; 3], 0.7)
+        };
+        // as it is, it goes the way of wet paint, into its layer as it goes
+        assert!(wet.in_place());
+        let mask = wet.as_mask();
+        assert!(!mask.in_place());
+        assert!(mask.wet_pull.is_none() && !mask.wet_from_before && !mask.laid_in_place);
+        assert_eq!((mask.load, mask.dilution, mask.attack, mask.blur), (0.0, 0.0, 0.0, 0.0));
+        // paint laid in place alone is not the way of a mask either
+        let laid = StrokeStyle { laid_in_place: true, ..StrokeStyle::new(StrokeTool::Paint, [1.0; 3], 0.7) };
+        assert!(laid.in_place() && !laid.as_mask().in_place());
+        // what the stroke covers is the brush's still
+        assert_eq!((mask.opacity, mask.hardness, mask.color), (0.7, wet.hardness, [1.0; 3]));
+        // a dry style is as it was
+        let dry = StrokeStyle::new(StrokeTool::Paint, [1.0; 3], 0.7);
+        assert_eq!(dry.as_mask(), dry);
     }
 
     #[test]

@@ -194,8 +194,11 @@ impl State {
             self.last_filter = Some(Filter::Clone { offset: [offset.x, offset.y] });
         }
         let stamps = builder.add(&canvas_samples);
+        // what is painted is only where the adjustment goes: a brush mixing wet, or laying its paint
+        // in place, paints it dry here (its mix would go to the layer and leave the mask empty)
         let mut style =
-            StrokeStyle::for_brush(&brush, StrokeTool::Paint, [1.0, 1.0, 1.0], brush.opacity(sliders.opacity), false);
+            StrokeStyle::for_brush(&brush, StrokeTool::Paint, [1.0, 1.0, 1.0], brush.opacity(sliders.opacity), false)
+                .as_mask();
         let Some(canvas) = self.canvas.as_mut() else { return };
         if let Some(gpu) = self.gpu.as_ref() {
             canvas.use_sources(gpu, &mut style, &brush);
