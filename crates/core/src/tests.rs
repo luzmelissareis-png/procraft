@@ -16237,7 +16237,7 @@ fn probe_clone_with_any_brush() {
         let painted = rgba.chunks_exact(4).enumerate().filter(|(i, p)| i / W >= 220 && (p[0] < 235 || p[1] < 235 || p[2] < 235)).count();
         eprintln!("probe clone | {name:14} | {across:.1} px across | {painted} px laid down below the bars");
         for y in 0..W {
-            let (from, to) = (y * W * 4, (y * 4 * W) + n * W * 4);
+            let (from, to) = (y * W * 4, y * W * 16 + n * W * 4);
             sheet[to..to + W * 4].copy_from_slice(&rgba[from..from + W * 4]);
         }
     }
