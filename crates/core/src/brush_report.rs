@@ -158,6 +158,17 @@ impl ImportReport {
         found.into_iter().map(|(_, name, count)| (name, count)).collect()
     }
 
+    /// Takes out of the report the stand-ins for pictures `held` says are at hand (by the name a brush
+    /// gives the picture): they are given to the brushes right after the import, so they are not
+    /// something to tell of.
+    pub(crate) fn without_held(&mut self, held: &dyn Fn(&str) -> bool) {
+        for brush in &mut self.brushes {
+            for notes in [&mut brush.notes, &mut brush.second] {
+                notes.retain(|note| !matches!(note, Note::StandIn(_, name) if held(name)));
+            }
+        }
+    }
+
     /// Whether there is anything to tell the person: a brush that didn't come in or was changed.
     pub fn worth_telling(&self) -> bool {
         !self.failed.is_empty()

@@ -213,6 +213,13 @@ fun SourceEditor(vm: CanvasViewModel) {
                     shipped = null
                 }
                 library = false
+            }, onPickPocket = { picture ->
+                val pixels = vm.pocketLibrarySource(picture)
+                if (pixels.isNotEmpty()) {
+                    image = pixels
+                    shipped = null
+                }
+                library = false
             }) { library = false }
         }
     }
@@ -345,7 +352,7 @@ private fun SimpleSlider(value: Float, onChange: (Float) -> Unit, modifier: Modi
 }
 
 /** Which tab the source library is showing. */
-private enum class LibraryTab { SHIPPED, PROCREATE }
+private enum class LibraryTab { SHIPPED, PROCREATE, POCKET }
 
 /**
  * The source library: a sheet (580 x 575, 74 down) over the editor with its title and Cancel.
@@ -360,6 +367,7 @@ private fun SourceLibrary(
     grain: Boolean,
     onPick: (Int) -> Unit,
     onPickProcreate: (Int) -> Unit,
+    onPickPocket: (String) -> Unit,
     onCancel: () -> Unit,
 ) {
     var showGrains by remember { mutableStateOf(grain) }
@@ -368,7 +376,15 @@ private fun SourceLibrary(
 
     val shippedList: List<Pair<String, ImageBitmap?>> = if (showGrains) vm.grainLibrary else vm.shapeLibrary
     val procreateList: List<Pair<String, ImageBitmap?>> = if (showGrains) vm.procreateGrainLibrary else vm.procreateShapeLibrary
-    val all: List<Pair<String, ImageBitmap?>> = if (tab == LibraryTab.SHIPPED) shippedList else procreateList
+    // Procreate Pocket's pictures kept in the app (their small pictures are read as the tiles come into view)
+    val pocketNames: List<String> = remember(showGrains, tab) {
+        if (tab == LibraryTab.POCKET) vm.pocketLibrary(showGrains) else emptyList()
+    }
+    val all: List<Pair<String, ImageBitmap?>> = when (tab) {
+        LibraryTab.SHIPPED -> shippedList
+        LibraryTab.PROCREATE -> procreateList
+        LibraryTab.POCKET -> pocketNames.map { vm.pocketLabel(it) to null }
+    }
     val shown = all.withIndex().filter { query.isBlank() || it.value.first.contains(query.trim(), ignoreCase = true) }
 
     val atOrigin = remember {
@@ -406,7 +422,14 @@ private fun SourceLibrary(
                     Modifier.height(36.dp).clip(RoundedCornerShape(18.dp)).background(LibrarySearchFill).border(1.dp, LibrarySearchEdge, RoundedCornerShape(18.dp)),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    for ((label, t) in listOf("Built-in" to LibraryTab.SHIPPED, "Procreate" to LibraryTab.PROCREATE)) {
+                    val setTabs = remember {
+                        buildList<Pair<String, LibraryTab>> {
+                            add("Built-in" to LibraryTab.SHIPPED)
+                            add("Procreate" to LibraryTab.PROCREATE)
+                            if (vm.pocketHeld) add("Pocket" to LibraryTab.POCKET)
+                        }
+                    }
+                    for ((label, t) in setTabs) {
                         val active = tab == t
                         Box(
                             Modifier.height(36.dp).clip(RoundedCornerShape(18.dp))
@@ -431,18 +454,31 @@ private fun SourceLibrary(
                 items(shown.size) { k ->
                     val (i, item) = shown[k]
                     val (name, image) = item
+                    // a Pocket tile's small picture is read as it comes into view
+                    val tileImage: ImageBitmap? = if (tab == LibraryTab.POCKET) {
+                        val picture = pocketNames.getOrNull(i)
+                        androidx.compose.runtime.produceState<ImageBitmap?>(null, picture) {
+                            value = picture?.let { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { vm.pocketThumbnail(it) } }
+                        }.value
+                    } else {
+                        image
+                    }
                     // shape = white on black; grain = greyscale on black
                     val imageModifier = Modifier.fillMaxSize()
                     Column(
                         Modifier.width(147.dp).tap {
                             // each kind takes its own: a grain picked in the shape editor is not taken
                             if (showGrains == grain) {
-                                if (tab == LibraryTab.SHIPPED) onPick(i) else onPickProcreate(i)
+                                when (tab) {
+                                    LibraryTab.SHIPPED -> onPick(i)
+                                    LibraryTab.PROCREATE -> onPickProcreate(i)
+                                    LibraryTab.POCKET -> pocketNames.getOrNull(i)?.let(onPickPocket)
+                                }
                             }
                         },
                     ) {
                         Box(Modifier.size(147.dp, 146.dp).clip(RoundedCornerShape(8.dp)).background(Color.Black).border(1.dp, LibraryEdge, RoundedCornerShape(8.dp))) {
-                            image?.let { Image(it, contentDescription = name, contentScale = ContentScale.Crop, modifier = imageModifier) }
+                            tileImage?.let { Image(it, contentDescription = name, contentScale = ContentScale.Crop, modifier = imageModifier) }
                         }
                         Text(name, color = LibraryTitle, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 3.dp, top = 5.dp).height(21.dp))
                     }

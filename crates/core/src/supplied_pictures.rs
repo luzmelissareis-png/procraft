@@ -16,6 +16,12 @@
 //! still names the picture as its file did, so written out again it names the same picture, and it
 //! also carries the supplied picture as its own. The supplied picture is kept with the brush in the
 //! library, so it stays after the app is closed.
+//!
+//! The pictures that come with Procreate Pocket can be kept beside the app (the app reads them from
+//! the person's copy of Pocket, its .ipa file, one picture at a time): the app says which it holds
+//! ([`CanvasSession::set_pocket_pictures`]), an import doesn't tell of a stand-in for one of those,
+//! and [`CanvasSession::missing_picture_names`] says which ones the library's brushes still lack, for
+//! the app to supply with the same calls a picture file is supplied with.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,7 +31,7 @@ use procraft_engine::brushfile::Role;
 use procraft_engine::textures::TEXTURE_SIZE;
 
 use crate::brush_files::{ReadBrushes, decode_picture, full_image, gray_square};
-use crate::brush_report::is_plain_preset;
+use crate::brush_report::{ImportReport, is_plain_preset};
 use crate::{CanvasSession, State};
 
 /// The most pictures taken from one zip.
@@ -281,7 +287,32 @@ impl CanvasSession {
     }
 }
 
+#[uniffi::export]
+impl CanvasSession {
+    /// Says which pictures that come with Procreate Pocket are kept beside the app (their file names,
+    /// as they are kept): an import is not told to draw with a stand-in for one of them, because the
+    /// app supplies it to the brushes right after (see [`CanvasSession::missing_picture_names`]).
+    /// Replaces what was said before.
+    pub fn set_pocket_pictures(&self, names: Vec<String>) {
+        self.shared.lock().pocket_pictures = names.iter().map(|name| key_of(name)).collect();
+    }
+
+    /// The file names the library's brushes name pictures by and don't hold (see
+    /// [`State::missing_pictures`]), each once, in the library's order: what to supply them under.
+    pub fn missing_picture_names(&self) -> Vec<String> {
+        self.shared.lock().missing_pictures().into_iter().map(|(name, _)| name).collect()
+    }
+}
+
 impl State {
+    /// What an import's `report` tells, without the stand-ins for pictures that are kept beside the app
+    /// (see [`CanvasSession::set_pocket_pictures`]); none if nothing is left to tell.
+    pub(crate) fn import_told(&self, report: Option<ImportReport>) -> Option<String> {
+        let mut report = report?;
+        report.without_held(&|name| self.pocket_pictures.contains(&key_of(name)));
+        report.told()
+    }
+
     /// The pictures the library's brushes name and don't hold, and aren't plain presets (a round tip
     /// of some hardness, no grain: ours draws the same plain thing): for each, the file name to
     /// supply it under (the last part of the name, as the first brush to name it gives it) and the
@@ -848,5 +879,58 @@ mod tests {
         assert_eq!(names, ["A_Shape.png", "B_Shape.png"], "plain presets are not missing");
         assert_eq!(missing[0].1, ["Dual", "Second"]);
         let _ = shape::SOFT_ROUND;
+    }
+
+    #[test]
+    fn pictures_kept_beside_the_app_are_not_told_of_as_stand_ins() {
+        let brushes = [
+            named(
+                "Kombu",
+                stock("Procreate_Library/Kombu_Shape.png", false),
+                stock("Procreate_Library/Kombu_Grain.png", false),
+            ),
+            named("Other", stock("Procreate_Library/Other_Shape.png", false), None),
+        ];
+        let import = |kept: &[&str]| {
+            let s = CanvasSession::new(64, 64);
+            s.set_pocket_pictures(kept.iter().map(|n| (*n).to_owned()).collect());
+            assert!(s.import_any_brushes(sample_set(&brushes), Some("Sample.brushset".into()), 0).is_some());
+            let said = s.take_import_report();
+            (s, said)
+        };
+        // none kept: the import tells of the stand-ins
+        let (s, said) = import(&[]);
+        let said = said.expect("told");
+        assert!(said.contains("Kombu_Shape.png") && said.contains("Other_Shape.png"), "{said}");
+        assert_eq!(s.missing_picture_names(), ["Kombu_Shape.png", "Kombu_Grain.png", "Other_Shape.png"]);
+        // two kept (a name's capitals and folder don't matter): only the third is told of
+        let (s, said) = import(&["KOMBU_SHAPE.png", "pictures/Kombu_Grain.png"]);
+        let said = said.expect("the third is still told");
+        assert!(said.contains("Other_Shape.png") && !said.contains("Kombu_"), "{said}");
+        // the library still lacks all three: the app supplies the kept ones next
+        assert_eq!(s.missing_picture_names().len(), 3);
+        // all kept: nothing is told of stand-ins
+        let (_, said) = import(&["Kombu_Shape.png", "Kombu_Grain.png", "Other_Shape.png"]);
+        assert!(said.is_none_or(|t| !t.contains("stand-in") && !t.contains("Other_Shape")), "told of a kept picture");
+    }
+
+    #[test]
+    fn a_picture_is_supplied_by_the_calls_the_app_makes_one_picture_at_a_time() {
+        let s = session_with(&[named(
+            "Kombu",
+            stock("Procreate_Library/Kombu_Shape.png", false),
+            stock("Procreate_Library/Kombu_Grain.png", true),
+        )]);
+        for (name, tilt) in [("Kombu_Shape.png", 30), ("Kombu_Grain.png", 60)] {
+            assert!(s.missing_picture_names().iter().any(|n| n == name), "{name} is wanted");
+            let read = crate::read_brushes(picture(300, tilt), Some(name.into())).expect("a picture");
+            s.make_engine_brushes(read.clone());
+            assert_eq!(s.add_brushes_read(read, 0), None, "no brush is added");
+            assert!(s.take_import_report().is_some());
+        }
+        assert!(s.missing_picture_names().is_empty(), "both were given");
+        let kombu = library(&s).into_iter().next().expect("the brush");
+        assert!(kombu.stock.shape.as_ref().is_some_and(|g| g.supplied));
+        assert!(kombu.stock.grain.as_ref().is_some_and(|g| g.supplied));
     }
 }

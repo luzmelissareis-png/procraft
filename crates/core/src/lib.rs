@@ -621,6 +621,10 @@ pub(crate) struct State {
     /// What the last brush import came to, in a line or two, until it is told (see
     /// `CanvasSession::take_import_report`).
     pub(crate) import_report: Option<String>,
+    /// The file names (lower case) of the pictures that come with Procreate Pocket and are kept
+    /// beside the app for the brushes that name them (see `supplied_pictures.rs`): an import isn't
+    /// told to draw with a stand-in for one of these, because the app gives it to the brush at once.
+    pub(crate) pocket_pictures: std::collections::HashSet<String>,
     /// Where the library was last kept or read whole, and what it held then (see
     /// `brush_library::Images::Told`): kept again only once that changes.
     pub(crate) library_kept: Option<(std::path::PathBuf, u64)>,
@@ -1654,6 +1658,7 @@ impl CanvasSession {
             airbrush: None,
             grain_store: grain_store::GrainStore::default(),
             import_report: None,
+            pocket_pictures: std::collections::HashSet::new(),
             library_kept: None,
             plugin_stepping: 0,
             engine_studio: None,

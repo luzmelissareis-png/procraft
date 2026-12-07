@@ -2798,6 +2798,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (!brushesLoaded) loadBrushes(s)
         s.useColourHistory(colourHistory)
         session = s
+        // brushes of the library that name pictures of Procreate Pocket the app holds are given them
+        givePocketPictures()
         val model = s.modelInfo()
         modelOpen = model != null
         textureSets = model?.textureSets ?: emptyList()
@@ -4895,6 +4897,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // the name says which kind, when it has one we know; else our own kinds first, then
         // the other apps' (each told apart by its contents)
         val added = session?.let {
+            // pictures of Procreate Pocket the app holds are not told of as stand-ins: they are given to the
+            // brushes right after
+            withContext(Dispatchers.IO) { it.setPocketPictures(pocket.names()) }
             // the shared core tells the kinds apart and makes them brushes off the main
             // thread; they join the library here, once nothing holds a place in it
             val read = withContext(Dispatchers.Default) {
@@ -4949,6 +4954,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         brushesRead.clear()
         libraryChanged()
         if (told.isNotEmpty()) importTold = told.joinToString("\n\n")
+        // brushes that name pictures of Procreate Pocket the app holds are given them
+        givePocketPictures()
     }
 
     /**
@@ -5393,6 +5400,67 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Shipped image [index] of the source library. */
     fun librarySource(grain: Boolean, index: Int): ByteArray =
         io.github.artcraftandroid.procraft.core.sourceLibrary(grain).getOrNull(index)?.pixels ?: ByteArray(0)
+
+    // ── Procreate Pocket's own pictures ──────────────────────────────────────
+
+    /** The pictures of Procreate Pocket the app holds in its assets (a build made without them holds none). */
+    private val pocket by lazy { PocketPictures(getApplication<Application>()) }
+
+    /** Whether the app holds Pocket's pictures (the source library has a tab for them then). */
+    val pocketHeld: Boolean get() = pocket.has()
+
+    /** The pictures that serve as a grain ([grain]) or as a shape, by file name. */
+    fun pocketLibrary(grain: Boolean): List<String> = pocket.names().filter { pocket.serves(it, grain) }
+
+    /** A picture's name as the source library shows it. */
+    fun pocketLabel(name: String): String =
+        name.substringBeforeLast('.', name).replace("GL-", "").replace("Brush-Artery-", "").removePrefix("Brush-").replace('-', ' ')
+
+    /** The small picture the source library shows for [name]; none if it can't be read. Not for the main thread. */
+    fun pocketThumbnail(name: String): ImageBitmap? = pocket.thumbnail(name)?.asImageBitmap()
+
+    /** The pixels of picture [name] as the source editor takes them (see [procreateLibrarySource]); empty if it can't be read. */
+    fun pocketLibrarySource(name: String): ByteArray = pocket.picture(name)?.let { sourceFrom(it) } ?: ByteArray(0)
+
+    /**
+     * Gives the brushes that name pictures of Procreate Pocket the app holds those pictures, one at a time
+     * (each as a picture file is supplied: the core matches it by its exact file name), off the main thread.
+     * It runs as each artwork opens, and does nothing once every brush has its pictures, and after brushes are
+     * imported. Only a picture that couldn't be used is told: the import's own account leaves out the pictures
+     * the app holds.
+     */
+    private fun givePocketPictures() {
+        viewModelScope.launch {
+            val s = session ?: return@launch
+            val kept = withContext(Dispatchers.IO) { pocket.names() }
+            if (kept.isEmpty()) return@launch
+            val keptKeys = kept.map { it.lowercase() }.toHashSet()
+            val wanted = withContext(Dispatchers.IO) {
+                s.setPocketPictures(kept)
+                s.missingPictureNames().filter { it.lowercase() in keptKeys }
+            }
+            if (wanted.isEmpty()) return@launch
+            for (name in wanted) {
+                withContext(Dispatchers.IO) {
+                    val read = pocket.bytes(name)?.let { io.github.artcraftandroid.procraft.core.readBrushes(it, name) }
+                    if (read != null) {
+                        s.makeEngineBrushes(read)
+                        s.addBrushesRead(read, 0u)
+                        // (what came of one picture: only what couldn't be used is told, below)
+                        s.takeImportReport()
+                    }
+                }
+            }
+            libraryChanged()
+            val unused = withContext(Dispatchers.IO) { s.missingPictureNames().filter { it.lowercase() in keptKeys } }
+            if (unused.isNotEmpty()) {
+                val said = "Pictures of Procreate Pocket couldn't be used: " +
+                    unused.take(5).joinToString(", ") + (if (unused.size > 5) " and ${unused.size - 5} more" else "") +
+                    ". A stand-in is drawn for each."
+                importTold = listOfNotNull(importTold, said).joinToString("\n\n")
+            }
+        }
+    }
 
     // ── Procreate texture library ────────────────────────────────────────────
 

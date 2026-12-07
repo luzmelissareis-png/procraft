@@ -334,7 +334,7 @@ impl CanvasSession {
                 }
                 let mut st = self.shared.lock();
                 // what the import came to is told once (see `take_import_report`)
-                st.import_report = report.as_ref().and_then(ImportReport::told);
+                st.import_report = st.import_told(report);
                 // a set none of whose brushes read adds nothing
                 if brushes.is_empty() {
                     return None;
@@ -348,7 +348,7 @@ impl CanvasSession {
             }
             ReadBrushes::One(mut brush, report) => {
                 let mut st = self.shared.lock();
-                st.import_report = report.as_ref().and_then(ImportReport::told);
+                st.import_report = st.import_told(report);
                 st.grain_store.take(&mut brush);
                 let at = match st.library.iter().position(|s| s.name == IMPORTED) {
                     Some(at) => at,
