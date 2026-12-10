@@ -4486,3 +4486,44 @@ fn a_texture_rule_takes_a_dab_s_paint_by_its_strength() {
     // softly, half strength takes half the texture: all but a quarter left
     assert!(laid(&mut canvas, &mut doc, 33 + 16, 0.5).abs_diff(191) <= 4);
 }
+
+/// A faint line of round stamps from `from` to `to`, drawn, ended and shown.
+fn faint_line(gpu: &Gpu, doc: &mut Document, canvas: &mut Canvas, from: Vec2, to: Vec2) {
+    canvas.begin_stroke(doc.current(), StrokeStyle::new(StrokeTool::Paint, [0.1, 0.2, 0.6], 0.5));
+    let stamps: Vec<Stamp> = (0..=240)
+        .map(|i| {
+            let t = i as f32 / 240.0;
+            dot(Vec2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t), 10.0)
+        })
+        .collect();
+    canvas.add_stamps(&stamps);
+    canvas.end_stroke();
+    canvas.render(gpu, doc, None);
+}
+
+/// A stroke is put back to clear in the stroke texture only where it reached, from tiles of zeros,
+/// and all of it: nothing of it is left to be laid again by the next stroke whose rectangle takes in
+/// the same place. The first line is wider than two tiles (2300 > 2 x 1024), so it is cleared in
+/// three parts; the second's rectangle covers the whole first line but its stamps only cross it.
+#[test]
+fn a_stroke_leaves_nothing_of_itself_in_the_stroke_texture_for_the_next() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let (width, height) = (2300u32, 700u32);
+    let mut doc = Document::new(width, height);
+    let layer = doc.current();
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    faint_line(&gpu, &mut doc, &mut canvas, Vec2::new(40.0, 100.0), Vec2::new(2240.0, 100.0));
+    let before = canvas.read_layer(&gpu, layer).unwrap();
+    assert!(pixel(&before, width, 1000, 100)[3] > 100, "the first line is drawn");
+    assert_eq!(pixel(&before, width, 1000, 300), [0, 0, 0, 0], "and nothing else is");
+    faint_line(&gpu, &mut doc, &mut canvas, Vec2::new(60.0, 650.0), Vec2::new(2250.0, 20.0));
+    let after = canvas.read_layer(&gpu, layer).unwrap();
+    assert!(pixel(&after, width, 1000, 100)[3] > 100, "the first line is still there");
+    // the second line crosses the first near x = 1970; to the left of x = 1800 it is far above
+    let changed = (90..111)
+        .flat_map(|y| (40..1800).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&before, width, x, y) != pixel(&after, width, x, y))
+        .count();
+    assert_eq!(changed, 0, "{changed} pixels of the first line changed under the second stroke");
+}

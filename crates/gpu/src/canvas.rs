@@ -2044,6 +2044,8 @@ pub(crate) struct Pipelines {
     commit_paint: wgpu::RenderPipeline,
     commit_erase: wgpu::RenderPipeline,
     commit_locked: wgpu::RenderPipeline,
+    /// Zeros written into the stroke texture within a scissor rectangle.
+    clear_rect: wgpu::RenderPipeline,
     thumb: wgpu::RenderPipeline,
     transform: wgpu::RenderPipeline,
     mesh: wgpu::RenderPipeline,
@@ -6392,8 +6394,37 @@ impl Canvas {
                 }
             }
         }
-        drop(render_pass(encoder, "stroke clear", &self.stroke_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
+        // the stroke drew nothing outside what it reaches: only that is put back to clear
+        self.clear_stroke_within(encoder, stroke.bounds);
         self.dirty = self.dirty.union(rect);
+    }
+
+    /// Puts the stroke texture back to clear after a stroke that drew only within `reached`.
+    /// What it did not reach is clear already, so only that rectangle is cleared (zeros drawn
+    /// through a scissor): the cost follows the stroke, not the canvas. (The texture is 8 bytes a
+    /// pixel: clearing all of it at every lift of the pen wrote 800 MB on a 10000 x 10000 canvas,
+    /// however short the stroke.) A stroke reaching half the canvas or more takes the one clear
+    /// pass, as every stroke did.
+    fn clear_stroke_within(&self, encoder: &mut wgpu::CommandEncoder, reached: IRect) {
+        // a little to spare around what the stamps reach
+        let reached = IRect::new(reached.x0 - 2, reached.y0 - 2, reached.x1 + 2, reached.y1 + 2).intersect(self.full());
+        if reached.is_empty() {
+            return;
+        }
+        let whole = u64::from(self.width) * u64::from(self.height);
+        if u64::from(reached.width()) * u64::from(reached.height()) * 2 >= whole {
+            drop(render_pass(
+                encoder,
+                "stroke clear",
+                &self.stroke_view,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            ));
+            return;
+        }
+        let mut pass = render_pass(encoder, "stroke clear rectangle", &self.stroke_view, wgpu::LoadOp::Load);
+        pass.set_pipeline(&self.pipelines.clear_rect);
+        scissor(&mut pass, reached);
+        pass.draw(0..3, 0..1);
     }
 
     /// Before layers are blended into `lower` (the layer, and its opacity): each of `masks`
@@ -9923,6 +9954,35 @@ impl Pipelines {
         };
         let stamp = stamp_pipeline("stamp", PREMULTIPLIED_OVER);
         let stamp_max = stamp_pipeline("stamp max", MAXIMUM);
+        let clear_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("clear"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/clear.wgsl").into()),
+        });
+        let clear_rect = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("clear rectangle"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &clear_module,
+                entry_point: Some("vs_clear"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &clear_module,
+                entry_point: Some("fs_clear"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: STROKE_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: kept,
+        });
         let full = |label, entry, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -9958,6 +10018,7 @@ impl Pipelines {
             commit_paint: full("commit paint", "fs_commit", Some(PREMULTIPLIED_OVER)),
             commit_erase: full("commit erase", "fs_commit", Some(DESTINATION_OUT)),
             commit_locked: full("commit locked", "fs_commit_locked", None),
+            clear_rect,
             transform: blended_pipeline(
                 device,
                 kept,
