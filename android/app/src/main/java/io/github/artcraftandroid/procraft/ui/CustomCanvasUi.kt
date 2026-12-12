@@ -21,9 +21,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -68,6 +70,9 @@ private val DoneBlue get() = Pc.tinted(Color(0xFF0190FF))
 /** Where the last row the keypad types into (DPI) ends, down from the top: the page's 120, two
  * rows and their line, 24 between the groups, one row. */
 private val TypedBottom = 286.dp
+
+/** How high the keypad is on a phone's width: four keys 54 high, 6 apart, 12 above and below. */
+private val NarrowKeypadHeight = 258.dp
 
 /** The units sizes are typed in: the key's name, the unit's (as presets keep it) and its mark. */
 private enum class SizeUnit(val label: String, val key: String, val mark: String) {
@@ -127,6 +132,8 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
     }
     // the background's colour picker is open
     var picking by remember { mutableStateOf(false) }
+    // the page's own scroll, on a phone, where its rows may run longer than the screen
+    val pageScroll = rememberScrollState()
 
     fun preset() = CanvasPreset(name.trim().ifEmpty { "Untitled Canvas" }, unit.key, width, height, dpi, background, hidden, TimeLapseSettings(resolution, quality, hevc), profile)
     // what typing has made of the field so far goes into it
@@ -156,8 +163,10 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
     }
     BackHandler { vm.closeCustomCanvas() }
     BoxWithConstraints(Modifier.fillMaxSize().background(ScreenFill).pointerInput(Unit) { detectTapGestures { } }) {
-        // the sections
-        Column(Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp).width(319.dp).fillMaxHeight().clip(RoundedCornerShape(20.dp)).background(PanelFill)) {
+        // the sections: down the left; on a phone (narrow, the 319 panel and the page would not both
+        // fit across) two by two under the name, Cancel and Done
+        val narrow = maxWidth < 600.dp
+        if (!narrow) Column(Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp).width(319.dp).fillMaxHeight().clip(RoundedCornerShape(20.dp)).background(PanelFill)) {
             Text("Custom Canvas", color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 24.dp, top = 16.dp, bottom = 17.dp))
             Sections.forEachIndexed { i, s ->
                 val chosen = i == section
@@ -176,6 +185,26 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
                 }
             }
         }
+        if (narrow) {
+            Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 76.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (pair in Sections.withIndex().chunked(2)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for ((i, s) in pair) {
+                            val chosen = i == section
+                            Box(
+                                Modifier.weight(1f).height(40.dp).clip(CircleShape).background(if (chosen) Pc.Accent else PanelFill).clickable {
+                                    commit()
+                                    section = i
+                                },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(s.label, color = if (chosen) Color.White else IdleInk, fontSize = 14.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // the name, Cancel and Done
         // on a wide screen centred over the page, upright from its left
         val wide = maxWidth > maxHeight
@@ -186,13 +215,17 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
                 textAlign = if (wide) androidx.compose.ui.text.style.TextAlign.Center else androidx.compose.ui.text.style.TextAlign.Start,
             ),
             cursorBrush = SolidColor(Pc.Accent),
-            modifier = if (wide) {
+            modifier = if (narrow) {
+                // from the left edge to Cancel (and Import, on the colour profile page)
+                val room = maxWidth - 16.dp - (if (section == 1) 250.dp else 168.dp)
+                Modifier.offset(x = 16.dp, y = 28.dp).width(if (room > 80.dp) room else 80.dp)
+            } else if (wide) {
                 Modifier.padding(start = 372.dp, end = 32.dp).offset(y = 28.dp).fillMaxWidth()
             } else {
                 Modifier.offset(x = 394.dp, y = 28.dp).width(maxWidth - 394.dp - 160.dp)
             },
         )
-        Row(Modifier.align(Alignment.TopEnd).padding(top = 20.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.align(Alignment.TopEnd).padding(top = 20.dp, end = if (narrow) 16.dp else 20.dp), verticalAlignment = Alignment.CenterVertically) {
             // Cancel, and Import beside it on the colour profile page
             Row(Modifier.height(43.dp).clip(CircleShape).background(CapsuleFill).border(1.dp, CapsuleEdge, CircleShape), verticalAlignment = Alignment.CenterVertically) {
                 CapsuleText("Cancel") { vm.closeCustomCanvas() }
@@ -203,7 +236,16 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
                 Icon(PcIcons.DoneTick, contentDescription = "Create", tint = Color.White, modifier = Modifier.requiredSize(40.dp))
             }
         }
-        Column(Modifier.padding(start = 372.dp, end = 32.dp, top = 120.dp)) {
+        // the page: right of the sections; on a phone under them, scrolling where it runs longer than
+        // the room the keypad leaves
+        val typing = section == 0 && field != null
+        Column(
+            if (narrow) {
+                Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = 172.dp, bottom = if (typing) NarrowKeypadHeight else 0.dp).verticalScroll(pageScroll)
+            } else {
+                Modifier.padding(start = 372.dp, end = 32.dp, top = 120.dp)
+            },
+        ) {
             when (section) {
                 0 -> {
                     Group {
@@ -263,7 +305,7 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
             }
         }
         // the keypad, while a size is typed
-        if (section == 0 && field != null) {
+        if (typing) {
             Keypad(
                 Modifier.align(Alignment.BottomCenter),
                 wide,
@@ -288,6 +330,7 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
                     commit()
                     field = null
                 },
+                across = if (narrow) maxWidth else null,
             )
         }
         // the background's colour, in a compact picker hanging from its swatch (60 in from the
@@ -295,7 +338,7 @@ fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
         if (picking && section == 3) {
             Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { picking = false } })
             val pick = remember { HeldColor(background) { background = it } }
-            CompactColors(vm, pick, arrowX = 200.dp, modifier = Modifier.offset(x = maxWidth - 260.dp, y = 168.dp))
+            CompactColors(vm, pick, arrowX = if (narrow) 216.dp else 200.dp, modifier = Modifier.offset(x = maxWidth - 260.dp, y = if (narrow) 220.dp else 168.dp))
         }
     }
 }
@@ -373,7 +416,22 @@ private fun SwitchLine(label: String, on: Boolean, onChange: (Boolean) -> Unit) 
  * and its keys are that much shorter (to half), so it stays under the rows it types into.
  */
 @Composable
-private fun Keypad(modifier: Modifier, wide: Boolean, room: Dp, unit: SizeUnit, onUnit: (SizeUnit) -> Unit, onKey: (String) -> Unit, onNext: () -> Unit, onDone: () -> Unit) {
+private fun Keypad(
+    modifier: Modifier,
+    wide: Boolean,
+    room: Dp,
+    unit: SizeUnit,
+    onUnit: (SizeUnit) -> Unit,
+    onKey: (String) -> Unit,
+    onNext: () -> Unit,
+    onDone: () -> Unit,
+    across: Dp? = null,
+) {
+    // on a phone's width ([across] the screen's): the keys fitted to it
+    if (across != null) {
+        NarrowKeypad(modifier, across, unit, onUnit, onKey, onNext, onDone)
+        return
+    }
     val full = if (wide) 457.dp else 342.dp
     val fit = (room / full).coerceIn(0.5f, 1f)
     val w = if (wide) 150.dp else 120.dp
@@ -403,6 +461,44 @@ private fun Keypad(modifier: Modifier, wide: Boolean, room: Dp, unit: SizeUnit, 
                 Key("Backspace", KeyFill, Ink, 15.sp, w, h) { onKey("⌫") }
                 Key("Next", KeyFill, Ink, 15.sp, w, h) { onNext() }
                 Key("Done", KeyFill, Ink, 15.sp, w, h * 2 + down) { onDone() }
+            }
+        }
+    }
+}
+
+/**
+ * The keypad where the screen is [across] a phone: the same keys (units, digits, Backspace, Next and
+ * Done) in a panel as wide as the screen, the units by their short names, Backspace as "Del".
+ * Each key is 54 high and (what [across] leaves of 10 at each side, 10 between the groups and 6
+ * between the keys) a fifth of the width; [NarrowKeypadHeight] all told.
+ */
+@Composable
+private fun NarrowKeypad(modifier: Modifier, across: Dp, unit: SizeUnit, onUnit: (SizeUnit) -> Unit, onKey: (String) -> Unit, onNext: () -> Unit, onDone: () -> Unit) {
+    val side = 10.dp
+    val group = 10.dp
+    val gap = 6.dp
+    val h = 54.dp
+    val w = (across - side * 2 - group * 2 - gap * 2) / 5
+    Box(modifier.fillMaxWidth().height(NarrowKeypadHeight).background(KeypadFill).padding(horizontal = side, vertical = 12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(group)) {
+            Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+                for (u in listOf(SizeUnit.MILLIMETERS, SizeUnit.CENTIMETERS, SizeUnit.INCHES, SizeUnit.PIXELS)) {
+                    Key(u.key, if (u == unit) UnitChosen else KeyFill, if (u != unit) Ink else if (Pc.light) Color.White else Color(0xFF1F1F1F), 15.sp, w, h) { onUnit(u) }
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+                for (row in listOf(listOf("7", "8", "9"), listOf("4", "5", "6"), listOf("1", "2", "3"))) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(gap)) { for (k in row) Key(k, DigitFill, Ink, 24.sp, w, h) { onKey(k) } }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    Key("0", DigitFill, Ink, 24.sp, w * 2 + gap, h) { onKey("0") }
+                    Key(".", DigitFill, Ink, 24.sp, w, h) { onKey(".") }
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+                Key("Del", KeyFill, Ink, 15.sp, w, h) { onKey("⌫") }
+                Key("Next", KeyFill, Ink, 15.sp, w, h) { onNext() }
+                Key("Done", KeyFill, Ink, 15.sp, w, h * 2 + gap) { onDone() }
             }
         }
     }
