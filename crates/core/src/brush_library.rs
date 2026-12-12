@@ -1372,8 +1372,30 @@ impl CanvasSession {
                 log::error!("{e}");
             }
         }
-        if loaded && let Ok(choices) = std::fs::read_to_string(choices) {
-            self.load_brush_choices(choices);
+        // the choices go with the library they were kept for: the one put back or, while none has
+        // been kept, the library as it ships (not one that couldn't be read, nor after more
+        // shipped: places may have moved since)
+        let kept_choices = std::fs::read_to_string(&choices).ok();
+        let on_shipped = !loaded && !library.exists() && shipped == seen;
+        let mut applied = false;
+        if (loaded || on_shipped)
+            && let Some(text) = &kept_choices
+        {
+            applied = self.load_brush_choices(text.clone());
+        }
+        {
+            // (what the next log tells of a brush not remembered: which of these it was)
+            let st = self.shared.lock();
+            let (set, index) = st.paint_brush;
+            let name = st.library.get(set).and_then(|s| s.brushes.get(index)).map_or("-", |b| b.name.as_str());
+            log::info!(
+                "brushes opened: library {} ({}), choices {}, {}; paint brush {name:?} ({set}, {index}), {} recent",
+                if loaded { "put back" } else { "not put back" },
+                if library.exists() { "its file is kept" } else { "no file kept" },
+                kept_choices.as_ref().map_or_else(|| "none kept".to_owned(), |c| format!("{} bytes kept", c.len())),
+                if applied { "applied" } else { "not applied" },
+                st.recent_brushes.len(),
+            );
         }
         if loaded {
             // only with the library back can it be told which grains' and pictures' files nothing

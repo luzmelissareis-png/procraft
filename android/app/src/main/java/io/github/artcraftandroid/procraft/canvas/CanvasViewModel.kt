@@ -2374,6 +2374,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val cell = thumbAt[a.dir.name]
         viewModelScope.launch {
             val s = withContext(Dispatchers.IO) {
+                // the brushes in use when the last artwork closed are written first
+                choicesWriting?.join()
                 runCatching {
                     CanvasSession.open(a.dir.path).also {
                         loadBrushes(it)
@@ -5166,9 +5168,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         brushSets.forEachIndexed { i, set -> set.chosen?.let { setChoice[i] = it.toInt() } }
     }
 
+    /** The last write of the brush choices begun: an artwork opened next waits for it, so it reads them as they were left. */
+    @Volatile
+    private var choicesWriting: kotlinx.coroutines.Job? = null
+
     /** Keeps the tools' brushes, the sets' choices and each brush's sliders for the next session. */
     private fun keepChoices(s: CanvasSession) {
-        viewModelScope.launch(Dispatchers.IO) {
+        choicesWriting = viewModelScope.launch(Dispatchers.IO) {
             // (begun, it ends even if the canvas goes meanwhile)
             val kept = withContext(NonCancellable) {
                 brushLibraryWrites.withLock { runCatching { s.keepBrushChoices(brushesDir.path) }.getOrDefault(false) }

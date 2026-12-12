@@ -6546,6 +6546,38 @@ fn the_brushes_are_kept_in_their_folder_and_an_earlier_version_s_taken_in() {
 }
 
 #[test]
+fn a_brush_chosen_before_any_library_was_kept_is_the_one_a_new_session_opens_on() {
+    let dir = std::env::temp_dir().join(format!("procraft-choices-alone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let d = dir.to_string_lossy().into_owned();
+    let place = |s: &CanvasSession| (s.current_brush().set, s.current_brush().index);
+    let s = CanvasSession::new(64, 64);
+    assert!(!s.open_brushes(d.clone()));
+    // (the brush the library ships with)
+    let shipped_with = place(&s);
+    assert_ne!(shipped_with, (0, 3));
+    // a brush chosen, its size set and painted with: only the choices are kept (as the app keeps
+    // them each time a brush is chosen and when the artwork closes), no library
+    assert!(s.select_brush(0, 3));
+    s.set_brush_size(0.37);
+    s.shared.lock().note_recent((0, 3));
+    assert!(s.keep_brush_choices(d.clone()));
+    assert!(!dir.join("library.json").exists());
+    // the next session, the library still not kept, is on that brush at that size, with it in Recent
+    let t = CanvasSession::new(64, 64);
+    assert!(!t.open_brushes(d.clone()));
+    assert_eq!(place(&t), (0, 3));
+    assert!((t.info().size - 0.37).abs() < 1e-6);
+    assert_eq!(t.recent_brushes().len(), 1);
+    // after more shipped (fewer brushes seen than ship now) the places may have moved: not put back
+    std::fs::write(dir.join("seen.txt"), "1,1").unwrap();
+    let u = CanvasSession::new(64, 64);
+    assert!(!u.open_brushes(d.clone()));
+    assert_eq!(place(&u), shipped_with);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn brush_libraries_come_and_go_each_kept_in_its_own_files() {
     let dir = std::env::temp_dir().join(format!("procraft-libraries-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
