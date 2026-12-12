@@ -18,6 +18,12 @@
 //!   (`draw`), to get the surface's next image (`acquire`) and to present (`present`), and the time
 //!   between frames (`interval`).
 //!
+//! - `render`: where the frames' CPU time went, per frame and as median/90th percentile/most over the
+//!   stroke: laying the stamps (`stamps`), ending the stroke on its layer (`commit`), every other op
+//!   (`other`, with what comes after the ops), recompositing (`composite`), drawing to the window
+//!   (`display`), sending the commands to the GPU (`submit`), and what the frame did besides rendering
+//!   the canvas (`outside`); then the stroke's slowest frame, divided the same way. A frame that held
+//!   the canvas long (`a frame held the canvas`) says it too.
 //! - `lift`: what the end of the stroke took on the app's own thread (the canvas is held meanwhile,
 //!   so a frame or the next touch can wait for it): laying the last samples, closing the stroke (making
 //!   its final stamps, laying them and ending it on the canvas, with how many stamps were laid again),
@@ -47,6 +53,11 @@ fn on() -> bool {
 
 /// The most of a series that is kept (a long stroke's first part).
 const MOST_KEPT: usize = 4096;
+
+/// How long a stroke's line is held back, at most, for the lift to add its times: frames go on
+/// (and log the lines) while the lift still works, which it can for a while (it waits for the
+/// frame being drawn, then closes the stroke).
+const LIFT_WAIT: Duration = Duration::from_millis(2000);
 
 /// Milliseconds on the clock the system stamps input events with (`MotionEvent.getEventTime`, which
 /// is `SystemClock.uptimeMillis`: the monotonic clock).
@@ -87,6 +98,76 @@ impl Series {
     }
 }
 
+/// How the CPU's time in the frames' renders divided (see [`procraft_gpu::RenderTimes`]).
+#[derive(Default)]
+struct Phases {
+    prep: Series,
+    stamps: Series,
+    commit: Series,
+    other: Series,
+    composite: Series,
+    display: Series,
+    submit: Series,
+    /// What a frame took beyond the canvas's render (the view's motion, the selection, the rest).
+    outside: Series,
+    /// The slowest frame: how long it drew, and how its render divided.
+    slowest: Option<(f32, procraft_gpu::RenderTimes)>,
+}
+
+impl Phases {
+    fn add(&mut self, draw: f32, r: procraft_gpu::RenderTimes) {
+        self.prep.add(r.prep);
+        self.stamps.add(r.stamps);
+        self.commit.add(r.commit);
+        self.other.add(r.other + r.after);
+        self.composite.add(r.composite);
+        self.display.add(r.display);
+        self.submit.add(r.submit);
+        self.outside.add((draw - r.total).max(0.0));
+        if self.slowest.is_none_or(|(ms, _)| draw > ms) {
+            self.slowest = Some((draw, r));
+        }
+    }
+
+    /// The line's part for the frames' renders.
+    fn summary(&mut self) -> String {
+        let Some((draw, r)) = self.slowest else { return "render -".to_owned() };
+        format!(
+            "render ms: prep {} stamps {} commit {} other {} composite {} display {} submit {} outside {} | slowest frame {draw:.1} ms: {}",
+            self.prep.summary(),
+            self.stamps.summary(),
+            self.commit.summary(),
+            self.other.summary(),
+            self.composite.summary(),
+            self.display.summary(),
+            self.submit.summary(),
+            self.outside.summary(),
+            divided(&r, draw)
+        )
+    }
+}
+
+/// How a frame's render divided, for the log (`draw` the frame's whole time in milliseconds).
+pub(crate) fn divided(r: &procraft_gpu::RenderTimes, draw: f32) -> String {
+    format!(
+        "prep {:.1}, {} stamps {:.1}, commit {:.1}{}, {} ops {:.1}, after {:.1}, composite {:.1}, display {:.1}, submit {:.1}, \
+         the whole render {:.1}, outside it {:.1} ms",
+        r.prep,
+        r.stamp_count,
+        r.stamps,
+        r.commit,
+        if r.committed { " (a stroke ended)" } else { "" },
+        r.ops,
+        r.other,
+        r.after,
+        r.composite,
+        r.display,
+        r.submit,
+        r.total,
+        (draw - r.total).max(0.0)
+    )
+}
+
 /// The stroke being measured.
 struct Stroke {
     number: u64,
@@ -118,6 +199,7 @@ struct Stroke {
     acquire: Series,
     present: Series,
     interval: Series,
+    phases: Phases,
 }
 
 /// What the render thread tells of a frame it drew.
@@ -132,6 +214,8 @@ pub(crate) struct Frame {
     pub present: Duration,
     /// Since the frame before began to be presented.
     pub interval: Option<f32>,
+    /// How the canvas's render divided the CPU's time.
+    pub render: procraft_gpu::RenderTimes,
 }
 
 struct Probe {
@@ -142,8 +226,9 @@ struct Probe {
     /// Lines made and not logged yet (logged by the render thread, off the app's own).
     lines: Vec<String>,
     /// Whether the last line was made by the lift being handled now (so the lift's own times can
-    /// be added to it).
+    /// be added to it), and since when: it isn't logged before the lift adds them, within [`LIFT_WAIT`].
     fresh: bool,
+    made: Option<Instant>,
     /// How the lift's laying of the stroke went, until the lift adds it to the line.
     lay: Option<Lay>,
 }
@@ -163,7 +248,8 @@ struct Lay {
 }
 
 impl Probe {
-    const NEW: Probe = Probe { stroke: None, count: 0, newest: 0.0, lines: Vec::new(), fresh: false, lay: None };
+    const NEW: Probe =
+        Probe { stroke: None, count: 0, newest: 0.0, lines: Vec::new(), fresh: false, made: None, lay: None };
 
     #[allow(clippy::too_many_arguments)]
     fn began(&mut self, what: String, down_event: f64, handed: f64, queued: f64, lock: f32, work: f32, inked: bool, samples: usize) {
@@ -195,6 +281,7 @@ impl Probe {
             acquire: Series::default(),
             present: Series::default(),
             interval: Series::default(),
+            phases: Phases::default(),
         });
     }
 
@@ -231,6 +318,7 @@ impl Probe {
             s.age.add((shown - f.newest) as f32);
         }
         s.draw.add(f.draw.as_secs_f32() * 1000.0);
+        s.phases.add(f.draw.as_secs_f32() * 1000.0, f.render);
         s.acquire.add(f.acquire.as_secs_f32() * 1000.0);
         s.present.add(f.present.as_secs_f32() * 1000.0);
         if let Some(ms) = f.interval {
@@ -260,6 +348,22 @@ impl Probe {
         }
     }
 
+    /// The lines to log now: all that are made, but for the newest while the lift that made it is
+    /// still at work and within [`LIFT_WAIT`] (frames go on meanwhile, and logged it without the
+    /// lift's times, which are the part that says what the end of the stroke cost).
+    fn take_ready(&mut self) -> Vec<String> {
+        let waiting = self.fresh && self.made.is_some_and(|at| at.elapsed() < LIFT_WAIT);
+        if waiting {
+            let newest = self.lines.pop();
+            let ready = std::mem::take(&mut self.lines);
+            self.lines.extend(newest);
+            ready
+        } else {
+            self.fresh = false;
+            std::mem::take(&mut self.lines)
+        }
+    }
+
     /// The stroke's line, if one was open.
     fn ended(&mut self) -> Option<String> {
         let mut s = self.stroke.take()?;
@@ -269,9 +373,10 @@ impl Probe {
             None => "none drawn".to_owned(),
         };
         let per = if s.batches > 0 { f64::from(s.samples) / f64::from(s.batches) } else { 0.0 };
+        let render = s.phases.summary();
         Some(format!(
             "latency #{} {} | arrive {} ms (first {:.1}) | begin {:.1} ms (lock {:.1}) | ink {ink} | shown: first frame {} ms, first ink {} ms \
-             | {} frames, age {} ms | draw {} acquire {} present {} interval {} ms | input work {} lock {} ms | {} batches, {:.1} samples each",
+             | {} frames, age {} ms | draw {} acquire {} present {} interval {} ms | {render} | input work {} lock {} ms | {} batches, {:.1} samples each",
             s.number,
             s.what,
             s.arrive.summary(),
@@ -337,7 +442,7 @@ pub(crate) fn frame(f: Frame) {
     let lines = {
         let mut p = probe();
         p.frame(f, shown);
-        std::mem::take(&mut p.lines)
+        p.take_ready()
     };
     for line in lines {
         log::info!("{line}");
@@ -356,6 +461,7 @@ pub(crate) fn ended() {
         if p.lines.len() < 8 {
             p.lines.push(line);
             p.fresh = true;
+            p.made = Some(Instant::now());
         }
     }
 }
@@ -413,6 +519,7 @@ mod tests {
             draw: Duration::from_millis(draw_ms),
             present: Duration::from_millis(1),
             interval: Some(8.3),
+            render: procraft_gpu::RenderTimes::default(),
         }
     }
 
@@ -476,6 +583,83 @@ mod tests {
         // and once
         p.lifted(9.0, 9.0, 9.0);
         assert_eq!(p.lines.last().unwrap().matches("| lift:").count(), 1);
+    }
+
+    #[test]
+    fn a_line_waits_for_its_lift_before_it_is_logged() {
+        let mut p = Probe::NEW;
+        p.began("x".into(), 1.0, 2.0, 3.0, 0.0, 0.0, true, 1);
+        // what `ended()` does: the line is made, and the lift that made it is yet to add its times
+        let line = p.ended().expect("a line");
+        p.lines.push(line);
+        p.fresh = true;
+        p.made = Some(Instant::now());
+        // frames go on while the lift works: they leave its line
+        assert!(p.take_ready().is_empty());
+        assert!(p.take_ready().is_empty());
+        assert_eq!(p.lines.len(), 1);
+        // an older line that is already complete goes out, the newest still waits
+        p.lines.insert(0, "older".to_owned());
+        assert_eq!(p.take_ready(), vec!["older".to_owned()]);
+        assert_eq!(p.lines.len(), 1);
+        // the lift is done: its times are on the line, which goes out with the next frame
+        p.lifted(1.0, 2.0, 3.0);
+        let out = p.take_ready();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains("| lift: last samples 1.0, closing 2.0, after 3.0 ms"), "{}", out[0]);
+        assert!(p.lines.is_empty());
+        // a lift that never comes is not waited for forever
+        p.lines.push("late".to_owned());
+        p.fresh = true;
+        p.made = Instant::now().checked_sub(LIFT_WAIT * 2);
+        assert_eq!(p.take_ready(), vec!["late".to_owned()]);
+        assert!(!p.fresh);
+        // and what it adds then is not added to a line that is gone
+        p.lifted(1.0, 1.0, 1.0);
+        assert!(p.lines.is_empty());
+    }
+
+    #[test]
+    fn the_strokes_line_says_where_its_frames_spent_their_time() {
+        let mut p = Probe::NEW;
+        p.began("x".into(), 1000.0, 1003.0, 1004.0, 0.0, 0.0, true, 1);
+        let render = |stamps: f32, commit: f32, total: f32| procraft_gpu::RenderTimes {
+            prep: 0.5,
+            stamps,
+            stamp_count: 40,
+            commit,
+            other: 0.25,
+            ops: 3,
+            after: 0.25,
+            composite: 2.0,
+            display: 3.0,
+            submit: 4.0,
+            total,
+            committed: commit > 0.0,
+        };
+        let mut quick = frame(1000.0, 1006.0, 20);
+        quick.render = render(5.0, 0.0, 15.0);
+        p.frame(quick, 1030.0);
+        // the slowest: a frame that drew 150 ms, 120 of them in the render's ending of a stroke
+        let mut slow = frame(1000.0, 1040.0, 150);
+        slow.render = render(5.0, 120.0, 135.0);
+        p.frame(slow, 1200.0);
+        let line = p.ended().expect("a line");
+        assert!(line.contains("| render ms: prep "), "{line}");
+        // (two frames: a series' middle is the upper one of two)
+        assert!(line.contains("commit 120.0/120.0/120.0"), "{line}");
+        assert!(line.contains("outside 15.0/15.0/15.0"), "{line}");
+        assert!(
+            line.contains(
+                "| slowest frame 150.0 ms: prep 0.5, 40 stamps 5.0, commit 120.0 (a stroke ended), 3 ops 0.2"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("the whole render 135.0, outside it 15.0 ms"), "{line}");
+        // a stroke with no frame says so
+        let mut q = Probe::NEW;
+        q.began("y".into(), 1.0, 2.0, 3.0, 0.0, 0.0, true, 1);
+        assert!(q.ended().expect("a line").contains("| render - |"));
     }
 
     #[test]

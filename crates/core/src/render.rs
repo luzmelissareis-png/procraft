@@ -184,7 +184,7 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
         };
         let acquired = acquiring.elapsed();
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let (drawn, newest, started_ms, interval) = {
+        let (drawn, newest, started_ms, interval, render) = {
             let mut guard = shared.lock();
             let st = &mut *guard;
             let held = Instant::now();
@@ -197,6 +197,8 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
                 continue;
             }
             st.draw_frame(&view, format, size, screen, started);
+            // where the canvas's render spent the CPU's time in the frame (for the latency log)
+            let render = st.canvas.as_mut().map(procraft_gpu::Canvas::take_render_times).unwrap_or_default();
             let now = Instant::now();
             let mut interval = None;
             if let Some(prev) = last_present {
@@ -207,12 +209,16 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
             let drawn = held.elapsed();
             // everything else waits on the lock meanwhile
             if held.elapsed() > SLOW_FRAME {
-                log::warn!("a frame held the canvas {} ms", held.elapsed().as_millis());
+                log::warn!(
+                    "a frame held the canvas {} ms ({})",
+                    held.elapsed().as_millis(),
+                    crate::latency::divided(&render, held.elapsed().as_secs_f32() * 1000.0)
+                );
             }
             // whoever waited on the lock meanwhile (a touch) has it next, before this thread's
             // next frame
             parking_lot::MutexGuard::unlock_fair(guard);
-            (drawn, newest, started_ms, interval)
+            (drawn, newest, started_ms, interval, render)
         };
         let presenting = Instant::now();
         queue.present(frame);
@@ -223,6 +229,7 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
             draw: drawn,
             present: presenting.elapsed(),
             interval,
+            render,
         });
         showing.shown();
         if !std::mem::replace(&mut pipelines_kept, true) {

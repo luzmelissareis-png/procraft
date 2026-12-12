@@ -2317,6 +2317,8 @@ pub struct Canvas {
     resident_budget: u64,
     needed_at: HashMap<LayerId, u64>,
     renders: u64,
+    /// Where the renders since the last [`Canvas::take_render_times`] spent their time.
+    frame_times: RenderTimes,
     undo: Vec<Step>,
     redo: Vec<Step>,
     transforming: Option<Transforming>,
@@ -2629,6 +2631,7 @@ impl Canvas {
             resident_budget: 0,
             needed_at: HashMap::new(),
             renders: 0,
+            frame_times: RenderTimes::default(),
             dirty: IRect::from_size(width, height),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -4592,9 +4595,17 @@ impl Canvas {
         self.needed_at.retain(|id, _| keep.contains(id));
     }
 
+    /// Where the renders since the last call spent their time (all of them, a frame's), then
+    /// starts again.
+    pub fn take_render_times(&mut self) -> RenderTimes {
+        std::mem::take(&mut self.frame_times)
+    }
+
     /// Records and submits everything queued, recomposites what changed and draws to `target`.
     /// Undoing a structural step puts the earlier document into `doc`.
     pub fn render(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>) {
+        let began = std::time::Instant::now();
+        let mut spent = RenderTimes::default();
         self.sync_layers(gpu, doc);
         // the stroke's bind goes with the open stroke's grain
         let full_grain = self.active.as_ref().and_then(|a| a.style.full_grain);
@@ -4706,6 +4717,7 @@ impl Canvas {
         // stamps' work recorded and not sent yet
         let mut recorded = 0u64;
         let mut ops = ops.into_iter();
+        spent.prep = ms_since(began);
         while let Some(op) = ops.next() {
             if live.as_ref().is_some_and(|live| !self.keeps_caches(&op, live)) {
                 self.let_go_caches(true);
@@ -4741,6 +4753,21 @@ impl Canvas {
                 self.queued_second = None;
                 self.smudge_refused = false;
             }
+            let (kind, op_began) = (
+                match &op {
+                    Op::Stamps { instances, .. } => {
+                        spent.stamp_count =
+                            spent.stamp_count.saturating_add(u32::try_from(instances.len()).unwrap_or(u32::MAX));
+                        0u8
+                    }
+                    Op::Commit(_) => {
+                        spent.committed = true;
+                        1
+                    }
+                    _ => 2,
+                },
+                std::time::Instant::now(),
+            );
             match op {
                 Op::Stamps { instances, wet, picks, times, style, layer, clear, second: false, .. }
                     if style.in_place() =>
@@ -5638,7 +5665,15 @@ impl Canvas {
                     history_changed = true;
                 }
             }
+            let took = ms_since(op_began);
+            match kind {
+                0 => spent.stamps += took,
+                1 => spent.commit += took,
+                _ => spent.other += took,
+            }
+            spent.ops = spent.ops.saturating_add(1);
         }
+        let after_began = std::time::Instant::now();
         if history_changed {
             self.collect_layers(doc);
         }
@@ -5658,6 +5693,8 @@ impl Canvas {
         // after the caches: caches just made want the whole picture composited again
         let dirty = self.dirty.intersect(self.full());
         let device = &gpu.device;
+        spent.after = ms_since(after_began);
+        let composite_began = std::time::Instant::now();
         // while caches are remade the composite stays as it was, what changed kept for after
         if self.remake.is_none() {
             if !dirty.is_empty() {
@@ -5667,6 +5704,8 @@ impl Canvas {
             }
             self.dirty = IRect::EMPTY;
         }
+        spent.composite = ms_since(composite_began);
+        let display_began = std::time::Instant::now();
 
         // the veil's rectangle, the colour round the canvas and its hole, for its shader
         if let (Some(target), Some(veil)) = (target.as_ref(), self.veil.as_ref()) {
@@ -5696,13 +5735,18 @@ impl Canvas {
             let glass = backdrop.map(|b| (b, self.frost_ready(device, &mut encoder, &mut uniforms, &target, b, None)));
             self.display(device, &mut encoder, &mut uniforms, &target, predicted, glass);
         }
+        spent.display = ms_since(display_began);
+        let submit_began = std::time::Instant::now();
         self.write_uniforms(gpu, &uniforms);
         gpu.queue.submit([encoder.finish()]);
+        spent.submit = ms_since(submit_began);
         for buffer in uploaded {
             self.uploads.give_back(buffer);
         }
         self.renders = self.renders.wrapping_add(1);
         self.park_extra(gpu, doc);
+        spent.total = ms_since(began);
+        self.frame_times = self.frame_times.plus(spent);
         // the work held back, in a submission after this one's
         if deferred {
             self.render(gpu, doc, None);
@@ -10467,6 +10511,105 @@ fn resident_mib() -> Option<u64> {
     }
 }
 
+/// Times, once with the GPU idle at the app's start, what a render pass costs over a texture the
+/// size of a canvas's: a tiled GPU (most phones') may load and store all of an attachment however
+/// little a pass draws in it, so a stroke's frame would cost by the canvas's size, not the stroke's.
+/// For a few sizes of the stroke's texture: a pass that loads it and draws in a corner of it (as the
+/// end of a stroke clears what it reached), one that clears it, one that only loads it; for the
+/// layer's texture the same without the drawing; and a layer copied aside (a stroke's undo step).
+/// Each is sent alone and waited for, so a time is the GPU's with the submit's. Said in the log.
+pub(crate) fn probe_passes(gpu: &Gpu) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let info = gpu.adapter.get_info();
+    if info.device_type == wgpu::DeviceType::Cpu || DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let device = &gpu.device;
+    let pipelines = gpu.canvas_pipelines();
+    let sent = |encoder: Option<wgpu::CommandEncoder>| -> f32 {
+        let began = std::time::Instant::now();
+        gpu.queue.submit(encoder.map(wgpu::CommandEncoder::finish));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        ms_since(began)
+    };
+    // the middle of the runs after the first (which warms what a driver makes on first use)
+    let middle = |runs: Vec<f32>| -> f32 {
+        let mut rest: Vec<f32> = runs.into_iter().skip(1).collect();
+        rest.sort_by(f32::total_cmp);
+        rest.get(rest.len() / 2).copied().unwrap_or(0.0)
+    };
+    let new_encoder = || device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pass probe") });
+    let empty = middle((0..5).map(|_| sent(None)).collect());
+    let corner = IRect::new(0, 0, 200, 200);
+    let mut said = Vec::new();
+    for side in [512u32, 1024, 2048] {
+        if side > gpu.max_texture_size() {
+            continue;
+        }
+        let target = texture(device, "pass probe", side, side, STROKE_FORMAT);
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let timed = |load: wgpu::LoadOp<wgpu::Color>, draw: bool| -> f32 {
+            middle(
+                (0..5)
+                    .map(|_| {
+                        let mut encoder = new_encoder();
+                        {
+                            let mut pass = render_pass(&mut encoder, "pass probe", &view, load);
+                            if draw {
+                                pass.set_pipeline(&pipelines.clear_rect);
+                                scissor(&mut pass, corner);
+                                pass.draw(0..3, 0..1);
+                            }
+                        }
+                        sent(Some(encoder))
+                    })
+                    .collect(),
+            )
+        };
+        said.push(format!(
+            "{side}x{side} stroke texture: load and draw a corner {:.1}, clear {:.1}, load only {:.1}",
+            timed(wgpu::LoadOp::Load, true),
+            timed(wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), false),
+            timed(wgpu::LoadOp::Load, false)
+        ));
+    }
+    let side = 2048.min(gpu.max_texture_size());
+    let layer = texture(device, "pass probe layer", side, side, LAYER_FORMAT);
+    let layer_view = layer.create_view(&wgpu::TextureViewDescriptor::default());
+    let layer_pass = |load: wgpu::LoadOp<wgpu::Color>| -> f32 {
+        middle(
+            (0..5)
+                .map(|_| {
+                    let mut encoder = new_encoder();
+                    drop(render_pass(&mut encoder, "pass probe layer", &layer_view, load));
+                    sent(Some(encoder))
+                })
+                .collect(),
+        )
+    };
+    let (layer_load, layer_clear) =
+        (layer_pass(wgpu::LoadOp::Load), layer_pass(wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
+    let made = std::time::Instant::now();
+    let aside = texture(device, "pass probe copy", side, side, LAYER_FORMAT);
+    let made = ms_since(made);
+    let copied = middle(
+        (0..5)
+            .map(|_| {
+                let mut encoder = new_encoder();
+                encoder.copy_texture_to_texture(copy_at(&layer, 0, 0), copy_at(&aside, 0, 0), extent(side, side));
+                sent(Some(encoder))
+            })
+            .collect(),
+    );
+    log::info!(
+        "pass probe on {} ({:?}), each alone and waited for, ms: an empty submit {empty:.1}; {}; {side}x{side} layer texture: \
+         load {layer_load:.1}, clear {layer_clear:.1}; a layer made {made:.1} and copied aside {copied:.1}",
+        info.name,
+        info.backend,
+        said.join("; ")
+    );
+}
+
 fn texture(device: &wgpu::Device, label: &str, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
     // where the GPU's block compression loses parts of a picture redrawn a part at a time (Mali),
     // a texture that can be a storage one is kept uncompressed
@@ -10551,6 +10694,60 @@ const PARKED_PICTURE_SIDE: u32 = 192;
 pub struct RemakeStats {
     pub renders: u32,
     pub largest_part: usize,
+}
+
+/// Where the CPU spent the time of renders, milliseconds (for the latency log: a frame that takes
+/// long says in which part). The renders of one frame add up ([`Canvas::take_render_times`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RenderTimes {
+    /// Before the first op: the layers' textures, the stamps' upload, the uniforms.
+    pub prep: f32,
+    /// The ops that lay stamps (their passes recorded), and how many stamps.
+    pub stamps: f32,
+    pub stamp_count: u32,
+    /// The ops that end a stroke on its layer (the step kept aside, the stroke put in).
+    pub commit: f32,
+    /// Every other op (history, layers, selections), and how many ops there were all told.
+    pub other: f32,
+    pub ops: u32,
+    /// After the ops: the history's layers, the caches.
+    pub after: f32,
+    /// Recompositing what changed.
+    pub composite: f32,
+    /// Drawing it to the window (the surround, the canvas, the glass).
+    pub display: f32,
+    /// The uniforms written, the commands finished and sent.
+    pub submit: f32,
+    /// The whole render.
+    pub total: f32,
+    /// Whether a stroke ended in it.
+    pub committed: bool,
+}
+
+impl RenderTimes {
+    /// These and `o`'s, added.
+    #[must_use]
+    pub fn plus(self, o: RenderTimes) -> RenderTimes {
+        RenderTimes {
+            prep: self.prep + o.prep,
+            stamps: self.stamps + o.stamps,
+            stamp_count: self.stamp_count.saturating_add(o.stamp_count),
+            commit: self.commit + o.commit,
+            other: self.other + o.other,
+            ops: self.ops.saturating_add(o.ops),
+            after: self.after + o.after,
+            composite: self.composite + o.composite,
+            display: self.display + o.display,
+            submit: self.submit + o.submit,
+            total: self.total + o.total,
+            committed: self.committed || o.committed,
+        }
+    }
+}
+
+/// Milliseconds since `at`.
+fn ms_since(at: std::time::Instant) -> f32 {
+    at.elapsed().as_secs_f32() * 1000.0
 }
 
 /// A layer's pixels made ready to park: compressed, with its small pictures. Made on any thread

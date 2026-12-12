@@ -17,9 +17,9 @@ pub use canvas::plugin_filter::{FilterCode, FilterProgram, FilterRun, read_filte
 pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_picture};
 pub use canvas::{
     Backdrop, Canvas, DisplayLut, Filter, FineThumbnail, LayerThumbnailStep, LiquifyMode, LiquifyStamp, MOST_TIPS,
-    PendingAlphas, PendingThumbnail, Readback, ReadyToPark, RemakeStats, Resample, SecondStroke, SelectionLook,
-    SharedStroke, SmallScene, Stripes, StrokeStyle, StrokeTool, SurroundGrid, Target, Thumbnail, TipKind,
-    most_resident, read_texture, start_reading, textures_bytes,
+    PendingAlphas, PendingThumbnail, Readback, ReadyToPark, RemakeStats, RenderTimes, Resample, SecondStroke,
+    SelectionLook, SharedStroke, SmallScene, Stripes, StrokeStyle, StrokeTool, SurroundGrid, Target, Thumbnail,
+    TipKind, most_resident, read_texture, start_reading, textures_bytes,
 };
 pub use kept::keep_pipelines_in;
 pub use lighting::Lighting;
@@ -481,6 +481,10 @@ impl Gpu {
             "canvases prepared: their pipelines in {pipelines} ms, the brushes' shapes and grains in {} ms",
             started.elapsed().as_millis().saturating_sub(pipelines)
         );
+        // once, the GPU idle: what its passes cost (said in the log; nothing is changed by it)
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| canvas::probe_passes(self))).is_err() {
+            log::warn!("the pass probe failed");
+        }
     }
 
     /// The pipelines canvases draw with, made by the first canvas on this device: from their
