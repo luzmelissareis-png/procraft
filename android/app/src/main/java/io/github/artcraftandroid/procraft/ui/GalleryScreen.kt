@@ -716,73 +716,93 @@ private fun GalleryHeader(
     onImport: () -> Unit,
     onPhoto: () -> Unit,
 ) {
-    Box(Modifier.fillMaxWidth().height(55.dp)) {
-        // into a stack the title changes at once; back out, the stack's name fades out as the
-        // gallery's fades in
-        androidx.compose.animation.AnimatedContent(
-            stack,
-            transitionSpec = {
-                if (targetState == null) {
-                    androidx.compose.animation.ContentTransform(
-                        androidx.compose.animation.fadeIn(Motion.titleIn()),
-                        androidx.compose.animation.fadeOut(Motion.titleOut()),
-                        sizeTransform = null,
-                    )
-                } else {
-                    androidx.compose.animation.ContentTransform(
-                        androidx.compose.animation.EnterTransition.None,
-                        androidx.compose.animation.ExitTransition.None,
-                        sizeTransform = null,
-                    )
+    // a phone is narrower than the title, the capsule and the button together at a tablet's sizes:
+    // there all are smaller and the title has the room the buttons leave, so none covers another
+    BoxWithConstraints(Modifier.fillMaxWidth().height(55.dp)) {
+        val compact = maxWidth < 480.dp
+        Row(Modifier.fillMaxWidth()) {
+            BoxWithConstraints(Modifier.weight(1f)) {
+                val titleSize = if (compact) ((maxWidth.value - 22f) / 4.3f).coerceIn(20f, 28f).sp else 36.sp
+                // into a stack the title changes at once; back out, the stack's name fades out as the
+                // gallery's fades in
+                androidx.compose.animation.AnimatedContent(
+                    stack,
+                    transitionSpec = {
+                        if (targetState == null) {
+                            androidx.compose.animation.ContentTransform(
+                                androidx.compose.animation.fadeIn(Motion.titleIn()),
+                                androidx.compose.animation.fadeOut(Motion.titleOut()),
+                                sizeTransform = null,
+                            )
+                        } else {
+                            androidx.compose.animation.ContentTransform(
+                                androidx.compose.animation.EnterTransition.None,
+                                androidx.compose.animation.ExitTransition.None,
+                                sizeTransform = null,
+                            )
+                        }
+                    },
+                    label = "title",
+                ) { name ->
+                    if (name != null) {
+                        // in a stack: back to the gallery (blue while touched, or while an artwork dragged
+                        // rests on it to go back), and the stack's name
+                        val touch = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                        val ink = if (heldOf(touch) || backLit) Pc.Accent else Pc.GalleryTitle
+                        Row(
+                            Modifier.padding(start = if (compact) 6.dp else 20.dp, top = 12.dp).height(41.dp).onGloballyPositioned { onBackPlaced(it.boundsInRoot()) }
+                                .clickable(touch, indication = null, onClick = onBack),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.width(if (compact) 32.dp else 40.dp), contentAlignment = Alignment.Center) {
+                                Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = ink, modifier = Modifier.size(if (compact) 24.dp else 28.dp))
+                            }
+                            Text(
+                                name,
+                                color = ink,
+                                fontSize = titleSize,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                    } else {
+                        Text(
+                            "ProCraft",
+                            color = Pc.GalleryTitle,
+                            fontSize = titleSize,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = if (compact) 16.dp else 32.dp, top = if (compact) 15.dp else 11.dp)
+                                .clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null, onClick = onAbout),
+                        )
+                    }
                 }
-            },
-            label = "title",
-        ) { name ->
-            if (name != null) {
-                // in a stack: back to the gallery (blue while touched, or while an artwork dragged
-                // rests on it to go back), and the stack's name
-                val touch = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-                val ink = if (heldOf(touch) || backLit) Pc.Accent else Pc.GalleryTitle
+            }
+            val bar = if (compact) 40.dp else 45.dp
+            Row(Modifier.padding(top = if (compact) 12.dp else 10.dp, end = if (compact) 12.dp else 20.dp), verticalAlignment = Alignment.CenterVertically) {
                 Row(
-                    Modifier.padding(start = 20.dp, top = 12.dp).height(41.dp).onGloballyPositioned { onBackPlaced(it.boundsInRoot()) }
-                        .clickable(touch, indication = null, onClick = onBack),
+                    Modifier.height(bar).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(Modifier.width(40.dp), contentAlignment = Alignment.Center) {
-                        Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = ink, modifier = Modifier.size(28.dp))
-                    }
-                    Text(name, color = ink, fontSize = 36.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                }
-            } else {
-                Text(
-                    "ProCraft",
-                    color = Pc.GalleryTitle,
-                    fontSize = 36.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 32.dp, top = 11.dp)
-                        .clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null, onClick = onAbout),
-                )
-            }
-        }
-        Row(Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(
-                Modifier.height(45.dp).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                for ((label, width) in listOf("Select" to 69.dp, "Import" to 71.dp, "Photo" to 66.dp)) {
-                    val action: () -> Unit = when (label) {
-                        "Import" -> onImport
-                        "Photo" -> onPhoto
-                        else -> onSelect
-                    }
-                    Box(Modifier.width(width).height(45.dp).clickable(onClick = action), contentAlignment = Alignment.Center) {
-                        Text(label, color = Pc.GalleryText, fontSize = 16.sp)
+                    val labels = if (compact) listOf("Select" to 60.dp, "Import" to 60.dp, "Photo" to 54.dp) else listOf("Select" to 69.dp, "Import" to 71.dp, "Photo" to 66.dp)
+                    for ((label, width) in labels) {
+                        val action: () -> Unit = when (label) {
+                            "Import" -> onImport
+                            "Photo" -> onPhoto
+                            else -> onSelect
+                        }
+                        Box(Modifier.width(width).height(bar).clickable(onClick = action), contentAlignment = Alignment.Center) {
+                            Text(label, color = Pc.GalleryText, fontSize = if (compact) 14.sp else 16.sp)
+                        }
                     }
                 }
-            }
-            Box(Modifier.padding(start = 12.dp).size(44.dp, 45.dp).clickable(onClick = onNew), contentAlignment = Alignment.Center) {
-                Box(Modifier.size(42.dp).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape))
-                Icon(PcIcons.Add, contentDescription = "New canvas", tint = Pc.GalleryText, modifier = Modifier.requiredSize(40.dp))
+                Box(Modifier.padding(start = if (compact) 8.dp else 12.dp).size(if (compact) 40.dp else 44.dp, bar).clickable(onClick = onNew), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(if (compact) 38.dp else 42.dp).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape))
+                    Icon(PcIcons.Add, contentDescription = "New canvas", tint = Pc.GalleryText, modifier = Modifier.requiredSize(if (compact) 36.dp else 40.dp))
+                }
             }
         }
     }
@@ -823,18 +843,34 @@ private fun SelectHeader(
     } else {
         listOf(SelectAction("Share", 65.dp, any, onShare), SelectAction("Delete", 70.dp, any, onDelete), SelectAction("More", 61.dp, true, onMore))
     }
-    Box(Modifier.fillMaxWidth().height(55.dp)) {
-        Text(title, color = Pc.GalleryTitle, fontSize = 36.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 32.dp, top = 11.dp))
-        Row(Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.height(45.dp).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape), verticalAlignment = Alignment.CenterVertically) {
-                for (a in actions) {
-                    Box(Modifier.width(a.width).height(45.dp).clickable(enabled = a.enabled, onClick = a.onClick), contentAlignment = Alignment.Center) {
-                        Text(a.label, color = if (a.enabled) Pc.GalleryTitle else Pc.GallerySize, fontSize = 16.sp)
+    // (as the gallery's title row: on a phone all smaller, the title in the room the buttons leave)
+    BoxWithConstraints(Modifier.fillMaxWidth().height(55.dp)) {
+        val compact = maxWidth < 480.dp
+        Row(Modifier.fillMaxWidth()) {
+            BoxWithConstraints(Modifier.weight(1f)) {
+                val titleSize = if (compact) ((maxWidth.value - 22f) / 4.3f).coerceIn(20f, 28f).sp else 36.sp
+                Text(
+                    title,
+                    color = Pc.GalleryTitle,
+                    fontSize = titleSize,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = if (compact) 16.dp else 32.dp, top = if (compact) 15.dp else 11.dp),
+                )
+            }
+            val bar = if (compact) 40.dp else 45.dp
+            Row(Modifier.padding(top = if (compact) 12.dp else 10.dp, end = if (compact) 12.dp else 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.height(bar).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape), verticalAlignment = Alignment.CenterVertically) {
+                    for (a in actions) {
+                        Box(Modifier.width(if (compact) a.width * 0.9f else a.width).height(bar).clickable(enabled = a.enabled, onClick = a.onClick), contentAlignment = Alignment.Center) {
+                            Text(a.label, color = if (a.enabled) Pc.GalleryTitle else Pc.GallerySize, fontSize = if (compact) 14.sp else 16.sp)
+                        }
                     }
                 }
-            }
-            Box(Modifier.padding(start = 13.dp).size(44.dp, 45.dp).clip(CircleShape).background(Pc.tinted(Color(0xFF0190FF))).clickable(onClick = onDone), contentAlignment = Alignment.Center) {
-                Icon(PcIcons.DoneTick, contentDescription = "Done", tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                Box(Modifier.padding(start = if (compact) 8.dp else 13.dp).size(if (compact) 40.dp else 44.dp, bar).clip(CircleShape).background(Pc.tinted(Color(0xFF0190FF))).clickable(onClick = onDone), contentAlignment = Alignment.Center) {
+                    Icon(PcIcons.DoneTick, contentDescription = "Done", tint = Color.White, modifier = Modifier.requiredSize(if (compact) 36.dp else 40.dp))
+                }
             }
         }
     }
