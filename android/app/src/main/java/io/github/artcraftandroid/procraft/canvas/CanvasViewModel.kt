@@ -213,6 +213,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     private var artworkDir: File? = null
 
+    /**
+     * Where the app was left: the folder of the artwork open on the canvas as the app went behind
+     * other apps, kept so that the app can open it again if the system ends it meanwhile (see
+     * [keepWhereLeft] and [returnToArtwork]).
+     */
+    private val whereLeft = app.getSharedPreferences("where_left", android.content.Context.MODE_PRIVATE)
+
+    /** Whether this run has looked for an artwork to open again: it does so once. */
+    private var returnChecked = false
+
     /** A save failed and was told of: the next failure isn't, until one succeeds again. */
     private var saveFailing = false
 
@@ -568,10 +578,60 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         strokeSound.follow(session?.takeIf { inFront && screen == Screen.CANVAS }, strokeSoundOn)
     }
 
-    /** The app came to the front ([front]) or went behind: the strokes' sound follows. */
+    /** The app came to the front ([front]) or went behind: the strokes' sound follows, and where the app is left is kept. */
     fun appInFront(front: Boolean) {
         inFront = front
         followStrokeSound()
+        keepWhereLeft(behind = !front)
+    }
+
+    /**
+     * Notes where the app is left as it goes behind other apps ([behind]): the artwork open on the
+     * canvas, if one is; the note goes as the app comes back. It is for the system ending the app
+     * meanwhile, which the person who left it for a moment doesn't expect: the app then starts
+     * afresh, on the gallery, and [returnToArtwork] opens the artwork again.
+     */
+    private fun keepWhereLeft(behind: Boolean) {
+        val open = artworkDir?.takeIf { behind && session != null && screen == Screen.CANVAS }
+        val note = whereLeft.edit()
+        if (open != null) note.putString(OPEN_WHEN_LEFT, open.path) else note.remove(OPEN_WHEN_LEFT)
+        note.apply()
+        val what = if (session != null) "artwork ${artworkDir?.name} is open" else "no artwork is open"
+        AppLog.i("return", if (behind) "the app went behind other apps; $what" else "the app came to the front; $what, the screen is $screen")
+    }
+
+    /**
+     * Opens again the artwork that was open on the canvas when the app last went behind other apps,
+     * if the system ended the app since: the app starts afresh, on the gallery, and the person
+     * would find it where they left a painting. Once a run; not after a crash or the like (see
+     * [AppLog.returnAfterLastRun]). What was kept is let go first, so that a start that goes wrong
+     * can't repeat.
+     */
+    fun returnToArtwork() {
+        if (returnChecked) return
+        returnChecked = true
+        val kept = whereLeft.getString(OPEN_WHEN_LEFT, null)
+        whereLeft.edit().remove(OPEN_WHEN_LEFT).apply()
+        if (kept == null) {
+            AppLog.i("return", "the app started afresh; no artwork was left open")
+            return
+        }
+        viewModelScope.launch {
+            if (!withContext(Dispatchers.IO) { AppLog.returnAfterLastRun(getApplication<Application>()) }) return@launch
+            // the window's size is needed to open the artwork (the app may only now be starting)
+            var waited = 0L
+            while (windowPx.width <= 1 && waited < WINDOW_WAIT_MS) {
+                kotlinx.coroutines.delay(CANVAS_POLL_MS)
+                waited += CANVAS_POLL_MS
+            }
+            val a = withContext(Dispatchers.IO) { store.find(File(kept)) }
+            if (a == null) {
+                AppLog.i("return", "the artwork left open is no longer in the gallery")
+                return@launch
+            }
+            AppLog.i("return", "opening artwork ${a.dir.name} again")
+            openArtwork(a)
+        }
     }
 
     /** How big the interface shows now, as a plugin says (1: as measured). */
@@ -8485,6 +8545,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
         /** How long a widget's tap waits for the window to be measured before opening anyway. */
         private const val WINDOW_WAIT_MS = 3000L
+
+        /** The note in [whereLeft]: the folder of the artwork open as the app went behind other apps. */
+        private const val OPEN_WHEN_LEFT = "openWhenLeft"
         private const val RECOLOR_THRESHOLD = "recolorThreshold"
 
         /** What undo and redo call a Recolor fill. */

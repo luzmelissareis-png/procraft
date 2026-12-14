@@ -84,6 +84,12 @@ object AppLog {
         toFile(LogLevel.ERROR, tag, message, error)
     }
 
+    /** A note, to the system's log and the file. */
+    fun i(tag: String, message: String) {
+        Log.i(tag, message)
+        toFile(LogLevel.INFO, tag, message)
+    }
+
     /** A line into the file only (its stack after it, for an error). */
     private fun toFile(level: LogLevel, tag: String, message: String, error: Throwable? = null) {
         if (!kept) return
@@ -119,6 +125,35 @@ object AppLog {
             toFile(LogLevel.INFO, "last runs", exitLine(exit) + (trace?.let { "\n" + it.trimEnd().prependIndent("    ") } ?: ""))
         }
         prefs.edit().putLong(EXIT_TOLD, exits.maxOf { it.timestamp }).apply()
+    }
+
+    /**
+     * Whether the app opens again the artwork that was left open, now that it starts afresh. Not if the
+     * run before ended in a crash, in the app's not responding, in its failing to start or in a force
+     * stop: the gallery shows then, so that an artwork that goes wrong can't keep the person out of
+     * it. Yes where the system doesn't say how runs end (before Android 11) or says nothing of the
+     * run before. How that run ended, and what is done about it, goes into the log.
+     */
+    fun returnAfterLastRun(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            toFile(LogLevel.INFO, "return", "how the run before ended is kept from Android 11 on: the artwork left open is opened again")
+            return true
+        }
+        val exit = runCatching {
+            context.getSystemService(ActivityManager::class.java)?.getHistoricalProcessExitReasons(context.packageName, 0, 1)?.firstOrNull()
+        }.getOrNull()
+        if (exit == null) {
+            toFile(LogLevel.INFO, "return", "no end of the run before is known: the artwork left open is opened again")
+            return true
+        }
+        val back = when (exit.reason) {
+            ApplicationExitInfo.REASON_CRASH, ApplicationExitInfo.REASON_CRASH_NATIVE, ApplicationExitInfo.REASON_ANR -> false
+            ApplicationExitInfo.REASON_INITIALIZATION_FAILURE, ApplicationExitInfo.REASON_USER_STOPPED -> false
+            else -> true
+        }
+        val done = if (back) "the artwork left open is opened again" else "the gallery shows"
+        toFile(LogLevel.INFO, "return", "the run before ended: ${exitLine(exit)}; $done")
+        return back
     }
 
     @RequiresApi(Build.VERSION_CODES.R)

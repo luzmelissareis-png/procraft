@@ -40,6 +40,14 @@ class ArtworkStore(val root: File) {
     /** The artwork changed last, in the gallery or a stack (each is saved when it is left). */
     fun mostRecent(): Artwork? = core.mostRecent()?.let(::artwork)
 
+    /** The artwork kept in folder [dir], in the gallery or in a stack; none if there is none (it was deleted, say). */
+    fun find(dir: File): Artwork? = list().firstNotNullOfOrNull { e ->
+        when (e) {
+            is Artwork -> e.takeIf { it.dir == dir }
+            is Stack -> e.artworks.firstOrNull { it.dir == dir }
+        }
+    }
+
     fun newFolder(at: File = root): File = File(core.newFolder(folder(at)))
 
     fun delete(a: Artwork) = core.delete(a.dir.path)

@@ -79,7 +79,12 @@ class MainActivity : ComponentActivity() {
                 window.colorMode = if (wide) android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT else android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT
             }
         }
+        // the app opened from its icon, no file opened with it and no widget's tap: where the
+        // system ended it behind other apps, it opens the artwork that was left open again
+        val action = intent?.action
+        val fromIcon = action == null || action == android.content.Intent.ACTION_MAIN
         importOpened(intent)
+        if (fromIcon) vm.returnToArtwork()
     }
 
     /** The app as installed and the system it runs on, as one text: it differs once either is updated. */
