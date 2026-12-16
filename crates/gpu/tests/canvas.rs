@@ -1371,6 +1371,38 @@ fn adjustments_redraw_the_layer_and_keep_to_the_selection() {
 }
 
 #[test]
+fn a_layer_texture_made_ahead_takes_a_painted_box_as_one_the_upload_makes() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let (w, h) = (40u32, 30u32);
+    let doc = Document::new(w, h);
+    let layer = doc.current();
+    // painted in a box only, the rest clear
+    let mut picture = vec![0u8; (w * h * 4) as usize];
+    for y in 8..20u32 {
+        for x in 5..31u32 {
+            let i = ((y * w + x) * 4) as usize;
+            picture[i..i + 4].copy_from_slice(&[200, 90, 40, 255]);
+        }
+    }
+    let painted = Some(procraft_engine::geom::IRect::new(5, 8, 31, 20));
+    // as an artwork opens: the upload makes the texture
+    let mut alone = Canvas::unfilled(&gpu, &doc).unwrap();
+    alone.upload_layer_painted(&gpu, layer, &picture, painted).unwrap();
+    // as it opens with the texture made while the layer is read (a second making finds it made)
+    let mut ahead = Canvas::unfilled(&gpu, &doc).unwrap();
+    ahead.make_layer_texture(&gpu, layer);
+    ahead.make_layer_texture(&gpu, layer);
+    ahead.upload_layer_painted(&gpu, layer, &picture, painted).unwrap();
+    assert_eq!(alone.read_layer(&gpu, layer).unwrap(), picture, "the box, and the rest clear");
+    assert_eq!(ahead.read_layer(&gpu, layer).unwrap(), picture, "the same with the texture made ahead");
+    // a texture made ahead and nothing sent: a clear layer
+    let mut clear = Canvas::unfilled(&gpu, &doc).unwrap();
+    clear.make_layer_texture(&gpu, layer);
+    assert!(clear.read_layer(&gpu, layer).unwrap().iter().all(|b| *b == 0));
+}
+
+#[test]
 fn a_narrow_blur_is_a_gaussian_of_every_pixel_either_side() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);

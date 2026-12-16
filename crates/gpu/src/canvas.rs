@@ -9119,6 +9119,22 @@ impl Canvas {
         Ok(())
     }
 
+    /// Layer `id`'s texture, made (clear).
+    fn new_layer_texture(&mut self, gpu: &Gpu, id: LayerId) {
+        let texture = texture(&gpu.device, "layer", self.width, self.height, LAYER_FORMAT);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.layers.insert(id, LayerGpu { texture, view });
+    }
+
+    /// Makes layer `id`'s texture (clear) now if it has none and isn't parked, for pixels still
+    /// being read that are about to go into it ([`Canvas::upload_layer_painted`] then finds it
+    /// made): an artwork opening makes it while its layer is read, not after.
+    pub fn make_layer_texture(&mut self, gpu: &Gpu, id: LayerId) {
+        if !self.layers.contains_key(&id) && !self.parked.contains_key(&id) {
+            self.new_layer_texture(gpu, id);
+        }
+    }
+
     /// [`Canvas::upload_layer`] for a layer as just made (clear): of `rgba`, the canvas's size,
     /// only `painted` is sent (where it isn't clear; none: nothing is). Not an undo step.
     pub fn upload_layer_painted(
@@ -9146,9 +9162,7 @@ impl Canvas {
     /// copy and the caches let go.
     fn put_layer_pixels(&mut self, gpu: &Gpu, id: LayerId, rect: Option<IRect>, data: &[u8], offset: u64, row: u32) {
         if !self.layers.contains_key(&id) {
-            let texture = texture(&gpu.device, "layer", self.width, self.height, LAYER_FORMAT);
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.layers.insert(id, LayerGpu { texture, view });
+            self.new_layer_texture(gpu, id);
         }
         self.touched(id);
         self.let_go_caches(false);
@@ -10616,12 +10630,10 @@ fn texture(device: &wgpu::Device, label: &str, width: u32, height: u32, format: 
     let uncompressed = crate::textures_uncompressed() && format == wgpu::TextureFormat::Rgba8Unorm;
     #[cfg(test)]
     let width = if tests::fails(label) { device.limits().max_texture_dimension_2d + 1 } else { width };
-    note_allocation(
-        "texture",
-        label,
-        u64::from(width) * u64::from(height) * u64::from(format.block_copy_size(None).unwrap_or(4)),
-    );
-    device.create_texture(&wgpu::TextureDescriptor {
+    let bytes = u64::from(width) * u64::from(height) * u64::from(format.block_copy_size(None).unwrap_or(4));
+    note_allocation("texture", label, bytes);
+    let began = std::time::Instant::now();
+    let made = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: extent(width, height),
         mip_level_count: 1,
@@ -10634,7 +10646,12 @@ fn texture(device: &wgpu::Device, label: &str, width: u32, height: u32, format: 
             | wgpu::TextureUsages::COPY_DST
             | if uncompressed { wgpu::TextureUsages::STORAGE_BINDING } else { wgpu::TextureUsages::empty() },
         view_formats: &[],
-    })
+    });
+    // a big one's making takes tens of milliseconds or more on a phone: the log tells how long
+    if bytes >= NOTED_BYTES {
+        log::info!("GPU memory: made texture \"{label}\" in {} ms", began.elapsed().as_millis());
+    }
+    made
 }
 
 /// A pair of textures layers are composited onto, the result in one of them.

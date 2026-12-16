@@ -212,6 +212,9 @@ object Motion {
     /** The grown artwork lifting off a canvas that took a while to draw: 0.15 s. */
     fun coverFade(): AnimationSpec<Float> = tween(150, easing = EaseInOut)
 
+    /** The note that a big artwork is still opening, fading in over the grown artwork (0.2 s) and out again with it. */
+    fun openingNote(): AnimationSpec<Float> = tween(200, easing = EaseInOut)
+
     /** Leaving a stack, the gallery's title fading in (0.11 s) as the stack's fades out (0.07 s). */
     fun titleIn(): androidx.compose.animation.core.FiniteAnimationSpec<Float> = tween(110, easing = EaseInOut)
     fun titleOut(): androidx.compose.animation.core.FiniteAnimationSpec<Float> = tween(70, easing = EaseInOut)

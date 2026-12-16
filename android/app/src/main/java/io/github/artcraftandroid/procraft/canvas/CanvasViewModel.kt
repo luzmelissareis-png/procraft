@@ -2397,7 +2397,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     suspend fun awaitCanvasDrawn() {
         val s = session ?: return
-        val failed = askUntil(viewModelScope, CANVAS_DRAWN_LIMIT_MS, CANVAS_POLL_MS) {
+        val ended = askUntil(viewModelScope, CANVAS_DRAWN_LIMIT_MS, CANVAS_POLL_MS) {
             val info = runCatching { s.info() }.getOrNull()
             when {
                 info == null -> false
@@ -2405,7 +2405,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 info.frames != 0uL -> false
                 else -> null
             }
-        } ?: false
+        }
+        noteOpenStep(
+            when (ended) {
+                null -> "the canvas had drawn no frame, the wait for it ended"
+                true -> "the canvas couldn't be drawn"
+                false -> "the canvas drew its first frame"
+            },
+        )
+        val failed = ended ?: false
         if (failed && session === s) message = "This device's graphics can't draw the canvas."
     }
 
@@ -2426,11 +2434,26 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** When the artwork being opened was asked for ([android.os.SystemClock.elapsedRealtime], milliseconds), for the log. */
+    @Volatile
+    private var openAskedAt = 0L
+
+    /**
+     * Tells the log that [what] happened in opening an artwork, and how long after it was asked for
+     * (tapped in the gallery, or its widget): where an artwork's opening spends its time shows
+     * there, beside the core's lines of the canvas being made.
+     */
+    fun noteOpenStep(what: String) {
+        val asked = openAskedAt
+        if (asked != 0L) AppLog.i("open", "$what, ${android.os.SystemClock.elapsedRealtime() - asked} ms after it was asked for")
+    }
+
     /** Opens artwork [a], the gallery zooming into its cell; then [then]. */
     fun openArtwork(a: Artwork, then: (() -> Unit)? = null) {
         // one artwork open at a time: a second session on it would leave the screen on the first
         if (opening || session != null) return
         opening = true
+        openAskedAt = android.os.SystemClock.elapsedRealtime()
         val cell = thumbAt[a.dir.name]
         viewModelScope.launch {
             val s = withContext(Dispatchers.IO) {
@@ -2445,11 +2468,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             opening = false
+            noteOpenStep("the artwork ${a.dir.name} was read")
             s.onSuccess {
                 if (!orientationMemory) it.forgetSavedView()
                 val m = it.openingViewMatrix(windowPx.width.toUInt(), windowPx.height.toUInt())
                 galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(it, m), opening = true) }
                 start(it, a.dir, brushesLoaded = true)
+                noteOpenStep("the canvas screen was set up" + if (cell == null) " (no zoom)" else "")
                 then?.invoke()
             }.onFailure { message = "This artwork can't be opened." }
         }

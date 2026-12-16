@@ -1398,10 +1398,28 @@ impl Shared {
         /// A layer read, for the GPU or (past what fits) to keep compressed.
         enum Read {
             /// Where it is painted (only that is sent), with its compressed copy when layers may
-            /// soon be paged.
-            Upload(Vec<u8>, Option<procraft_engine::geom::IRect>, Option<procraft_gpu::ReadyToPark>),
+            /// soon be paged. Shared: the thread that read it hashes it while it goes up.
+            Upload(Arc<Vec<u8>>, Option<procraft_engine::geom::IRect>, Option<procraft_gpu::ReadyToPark>),
             Park(procraft_gpu::ReadyToPark),
         }
+        /// Time spent on a part of reading the layers (summed over the threads that read), for the log.
+        #[derive(Default)]
+        struct Spent(std::sync::atomic::AtomicU64);
+        impl Spent {
+            fn since(&self, began: std::time::Instant) {
+                let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.0.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            }
+            fn ms(&self) -> u64 {
+                self.0.load(std::sync::atomic::Ordering::Relaxed) / 1000
+            }
+        }
+        let (decoding, copying_time, boxing, hashing) =
+            (Spent::default(), Spent::default(), Spent::default(), Spent::default());
+        // each layer's hash, once its thread has made it
+        let hashes: Vec<std::sync::OnceLock<u64>> = ids.iter().map(|_| std::sync::OnceLock::new()).collect();
+        // when the work in the hold of the GPU's checks ended: what follows is the GPU's own
+        let worked_until = std::cell::Cell::new(None::<std::time::Duration>);
         // every layer up as it was read, or no canvas (what was opened kept): one the GPU had no
         // memory for would show empty, and be saved so once painted on
         let made = gpu.checked(|| -> Result<Canvas, procraft_gpu::GpuError> {
@@ -1425,6 +1443,8 @@ impl Shared {
                 let (send, receive) = std::sync::mpsc::sync_channel(workers);
                 for _ in 0..workers {
                     let (send, next, ids) = (send.clone(), &next, &ids);
+                    let (decoding, copying_time, boxing, hashing, hashes) =
+                        (&decoding, &copying_time, &boxing, &hashing, &hashes);
                     scope.spawn(move || {
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1432,20 +1452,48 @@ impl Shared {
                             // none if the artwork changed meanwhile: what is made is let go
                             let layer =
                                 self.lock().pending_pixels.get(i).filter(|(at, _)| at == id).map(|(_, p)| p.clone());
+                            // a layer that goes up is hashed once it has been handed on, while it
+                            // goes up: the hash is for a later save, which nothing waits for
+                            let mut hash_after: Option<Arc<Vec<u8>>> = None;
                             let read = layer.map(|l| {
-                                l.pixels(w, h).map(|px| {
-                                    let hash = project::pixels_hash(&px);
+                                let began = std::time::Instant::now();
+                                let pixels = l.pixels(w, h);
+                                decoding.since(began);
+                                pixels.map(|px| {
                                     if i >= first_resident {
+                                        let began = std::time::Instant::now();
                                         let copy = copying.then(|| procraft_gpu::ReadyToPark::of(&px, w, h));
+                                        copying_time.since(began);
+                                        let began = std::time::Instant::now();
                                         let painted = crate::layer_ops::painted_rect(&px, w);
-                                        (Read::Upload(px, painted, copy), hash)
+                                        boxing.since(began);
+                                        let px = Arc::new(px);
+                                        hash_after = Some(Arc::clone(&px));
+                                        Read::Upload(px, painted, copy)
                                     } else {
-                                        (Read::Park(procraft_gpu::ReadyToPark::of(&px, w, h)), hash)
+                                        let began = std::time::Instant::now();
+                                        let hash = project::pixels_hash(&px);
+                                        hashing.since(began);
+                                        if let Some(slot) = hashes.get(i) {
+                                            let _ = slot.set(hash);
+                                        }
+                                        let began = std::time::Instant::now();
+                                        let ready = procraft_gpu::ReadyToPark::of(&px, w, h);
+                                        copying_time.since(began);
+                                        Read::Park(ready)
                                     }
                                 })
                             });
                             if send.send((i, read)).is_err() {
                                 break;
+                            }
+                            if let Some(px) = hash_after {
+                                let began = std::time::Instant::now();
+                                let hash = project::pixels_hash(&px);
+                                hashing.since(began);
+                                if let Some(slot) = hashes.get(i) {
+                                    let _ = slot.set(hash);
+                                }
                             }
                         }
                     });
@@ -1453,22 +1501,32 @@ impl Shared {
                 drop(send);
                 // the canvas made while the first layers are read (its textures take a while); if
                 // it can't be, the readers stop at their next layer, nothing taking what they read
+                let began = std::time::Instant::now();
                 let mut c = Canvas::unfilled(&gpu, &doc)?;
+                let textures_took = began.elapsed();
                 c.set_resident_budget(budget);
+                // the first layer that goes up has its texture made now, not once it is read: the
+                // texture (381 MiB on a 10000 x 10000 canvas) takes a while, the reading longer
+                if let Some(first) = ids.get(first_resident) {
+                    c.make_layer_texture(&gpu, *first);
+                }
                 let mut waiting = std::collections::BTreeMap::new();
                 let mut at = 0;
                 let mut unread = Vec::new();
-                for (i, read) in receive {
+                // how long this thread waited for the readers, and spent putting layers on
+                let (mut blocked, mut putting) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+                loop {
+                    let began = std::time::Instant::now();
+                    let Ok((i, read)) = receive.recv() else { break };
+                    blocked += began.elapsed();
                     waiting.insert(i, read);
                     while let Some(read) = waiting.remove(&at) {
                         let Some(id) = ids.get(at) else { break };
                         at += 1;
                         match read {
                             None => {}
-                            Some(Ok((layer, hash))) => {
-                                if let Ok(mut saved) = self.saving.lock() {
-                                    saved.read(*id, hash);
-                                }
+                            Some(Ok(layer)) => {
+                                let began = std::time::Instant::now();
                                 match layer {
                                     Read::Upload(px, painted, Some(copy))
                                         if copy.bytes() * 4 <= px.len()
@@ -1483,6 +1541,7 @@ impl Shared {
                                         Ok(())
                                     }
                                 }?;
+                                putting += began.elapsed();
                             }
                             Some(Err(e)) => {
                                 log::error!("layer {id:?}: {e}");
@@ -1491,7 +1550,17 @@ impl Shared {
                         }
                     }
                 }
+                // every reader has ended, so every hash is made: what a save finds unchanged
+                if let Ok(mut saved) = self.saving.lock() {
+                    for (id, hash) in ids.iter().zip(&hashes) {
+                        if let Some(hash) = hash.get() {
+                            saved.read(*id, *hash);
+                        }
+                    }
+                }
+                let began = std::time::Instant::now();
                 c.fill_rest(&gpu, &doc);
+                let rest_took = began.elapsed();
                 // as read: not changed
                 c.take_changed();
                 self.lock().layers_unread(unread);
@@ -1502,9 +1571,28 @@ impl Shared {
                     c.parked_layers(),
                     copies / 1024
                 );
+                log::info!(
+                    "canvas made, of those ms: textures and brush images {}, waiting for the layers to be read {}, \
+                     putting them on the GPU {}, the layers' rest {}; the layers' reading (summed over its threads) \
+                     decoded {}, copied compressed {}, painted box found {}, hashed {} (while they went up)",
+                    textures_took.as_millis(),
+                    blocked.as_millis(),
+                    putting.as_millis(),
+                    rest_took.as_millis(),
+                    decoding.ms(),
+                    copying_time.ms(),
+                    boxing.ms(),
+                    hashing.ms()
+                );
+                worked_until.set(Some(started.elapsed()));
                 Ok(c)
             })
         });
+        if let Some(until) = worked_until.get() {
+            // what the checks waited for after the work: the GPU finishing what it was sent
+            let after = started.elapsed().saturating_sub(until);
+            log::info!("canvas: the GPU's own work waited for after that, {} ms", after.as_millis());
+        }
         let mut st = self.lock();
         if st.canvas.is_some() {
             return;
