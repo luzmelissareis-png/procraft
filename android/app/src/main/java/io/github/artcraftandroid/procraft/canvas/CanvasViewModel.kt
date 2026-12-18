@@ -586,6 +586,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * The screen was left (a pause, which comes before the app is out of sight): where the app is left is
+     * kept at once, so the system ending the app between the two still finds it. Coming back lets it go.
+     */
+    fun screenLeft() {
+        keepWhereLeft(behind = true)
+    }
+
+    /**
      * Notes where the app is left as it goes behind other apps ([behind]): the artwork open on the
      * canvas, if one is; the note goes as the app comes back. It is for the system ending the app
      * meanwhile, which the person who left it for a moment doesn't expect: the app then starts
@@ -2413,6 +2421,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 false -> "the canvas drew its first frame"
             },
         )
+        // a canvas made without the opening zoom (a new artwork) is done being timed from its opening here;
+        // with the zoom, its last note ends it ([openNotesDone])
+        if (galleryZoom == null) openAskedAt = 0L
         val failed = ended ?: false
         if (failed && session === s) message = "This device's graphics can't draw the canvas."
     }
@@ -2446,6 +2457,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun noteOpenStep(what: String) {
         val asked = openAskedAt
         if (asked != 0L) AppLog.i("open", "$what, ${android.os.SystemClock.elapsedRealtime() - asked} ms after it was asked for")
+    }
+
+    /** The opening has told all it times: a canvas made later (a new artwork) is not timed from it. */
+    fun openNotesDone() {
+        openAskedAt = 0L
     }
 
     /** Opens artwork [a], the gallery zooming into its cell; then [then]. */

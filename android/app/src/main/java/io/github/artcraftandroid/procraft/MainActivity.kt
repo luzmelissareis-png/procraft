@@ -135,8 +135,15 @@ class MainActivity : ComponentActivity() {
         showProjection()
     }
 
+    override fun onPause() {
+        super.onPause()
+        AppLog.i("lifecycle", "the screen was left (onPause)")
+        vm.screenLeft()
+    }
+
     override fun onStop() {
         super.onStop()
+        AppLog.i("lifecycle", "the app is out of sight (onStop)")
         vm.appInFront(false)
         vm.saveNow()
         displays.unregisterDisplayListener(displayListener)
@@ -148,6 +155,7 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        AppLog.i("lifecycle", "the system asks apps to trim memory, level $level")
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) vm.session?.trimMemory()
     }
 

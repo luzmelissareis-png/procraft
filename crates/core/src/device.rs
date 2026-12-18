@@ -55,6 +55,12 @@ fn memory_free() -> Option<u64> {
     None
 }
 
+/// The memory the system says apps can still get, bytes (none where that can't be read): the log
+/// tells it at the end of a gesture and of a save, to show whether the phone was short of it.
+pub(crate) fn memory_available() -> Option<u64> {
+    memory_free()
+}
+
 /// The memory `/proc/meminfo`'s text says is available, bytes.
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn available_in(meminfo: &str) -> Option<u64> {

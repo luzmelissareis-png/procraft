@@ -17,7 +17,8 @@ pub use canvas::plugin_filter::{FilterCode, FilterProgram, FilterRun, read_filte
 pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_picture};
 pub use canvas::{
     Backdrop, Canvas, DisplayLut, Filter, FineThumbnail, LayerThumbnailStep, LiquifyMode, LiquifyStamp, MOST_TIPS,
-    PendingAlphas, PendingThumbnail, Readback, ReadyToPark, RemakeStats, RenderTimes, Resample, SecondStroke,
+    PendingAlphas, PendingThumbnail, Readback, ReadbackSpace, ReadyToPark, RemakeStats, RenderTimes, Resample,
+    SecondStroke,
     SelectionLook, SharedStroke, SmallScene, Stripes, StrokeStyle, StrokeTool, SurroundGrid, Target, Thumbnail,
     TipKind, most_resident, read_texture, start_reading, textures_bytes,
 };
@@ -473,13 +474,22 @@ impl Gpu {
     /// canvas on this device is made at once (slow: off the main thread).
     pub fn prepare_canvases(&self) {
         let started = std::time::Instant::now();
-        let _ = self.canvas_pipelines();
-        self.keep_pipelines();
-        let pipelines = started.elapsed().as_millis();
-        procraft_engine::textures::prepare();
+        // the brushes' shapes and grains need no GPU: they are made beside the pipelines (which the
+        // driver compiles), where they were made after them, 0.5 s later on a phone
+        let (pipelines, textures) = std::thread::scope(|scope| {
+            let textures = scope.spawn(|| {
+                let began = std::time::Instant::now();
+                procraft_engine::textures::prepare();
+                began.elapsed().as_millis()
+            });
+            let _ = self.canvas_pipelines();
+            self.keep_pipelines();
+            let pipelines = started.elapsed().as_millis();
+            (pipelines, textures.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        });
         log::info!(
-            "canvases prepared: their pipelines in {pipelines} ms, the brushes' shapes and grains in {} ms",
-            started.elapsed().as_millis().saturating_sub(pipelines)
+            "canvases prepared: their pipelines in {pipelines} ms, the brushes' shapes and grains in {textures} ms beside them, both done in {} ms",
+            started.elapsed().as_millis()
         );
         // once, the GPU idle: what its passes cost (said in the log; nothing is changed by it)
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| canvas::probe_passes(self))).is_err() {

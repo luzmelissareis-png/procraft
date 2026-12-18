@@ -1,22 +1,10 @@
 package io.github.artcraftandroid.procraft.ui
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -24,15 +12,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.lerp
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
@@ -40,11 +24,8 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import kotlin.math.roundToInt
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -53,9 +34,7 @@ import kotlinx.coroutines.launch
  * over the canvas getting ready ([overlay]): the artwork's cell grows to where its canvas will
  * be, turning as its view turns it, and the gallery fades over the last part, showing the canvas
  * and its bars. A canvas not yet
- * drawn by then (a big artwork) stays covered by the grown artwork until it is, then that fades;
- * if that takes more than a moment the grown artwork says it is opening, a ring turning, so that
- * it doesn't look stopped.
+ * drawn by then (a big artwork) stays covered by the grown artwork until it is, then that fades.
  * Closing, it is the gallery itself, starting with the cell where the canvas was and settling
  * back, as a picture of the canvas fades away over it.
  */
@@ -71,8 +50,6 @@ fun ZoomingGallery(vm: CanvasViewModel, overlay: Boolean) {
     // whether the canvas was drawn when the fade was due; if not, the cover holds and fades later
     var fadesWithZoom by remember(z) { mutableStateOf(true) }
     val cover = remember(z) { Animatable(1f) }
-    // the zoom over and the canvas still not drawn for a moment: the grown artwork says so
-    var waiting by remember(z) { mutableStateOf(false) }
     LaunchedEffect(z) {
         if (z.opening) {
             launch {
@@ -86,18 +63,15 @@ fun ZoomingGallery(vm: CanvasViewModel, overlay: Boolean) {
         }
         progress.animateTo(1f, if (z.opening) Motion.galleryOpen() else Motion.galleryClose())
         if (!fadesWithZoom) {
+            // (what the log says of the opening: when the zoom was over and the canvas still not drawn)
             vm.noteOpenStep("the zoom is over and the canvas not drawn yet")
-            // a big artwork can take a second more: after a moment the cover says it is opening
-            val note = launch {
-                delay(OPENING_NOTE_AFTER_MS)
-                if (!drawn) waiting = true
-            }
             snapshotFlow { drawn }.first { it }
-            note.cancel()
-            waiting = false
             cover.animateTo(0f, Motion.coverFade())
         }
-        if (z.opening) vm.noteOpenStep("the grown artwork gave way to the canvas")
+        if (z.opening) {
+            vm.noteOpenStep("the grown artwork gave way to the canvas")
+            vm.openNotesDone()
+        }
         vm.galleryZoom = null
     }
     val e = progress.value
@@ -126,11 +100,6 @@ fun ZoomingGallery(vm: CanvasViewModel, overlay: Boolean) {
                     },
                 ),
         ) { GalleryScreen(vm) }
-        // opening, a canvas that is slow to be made: the grown artwork says it is opening
-        if (z.opening) {
-            val shown by animateFloatAsState(if (waiting) 1f else 0f, Motion.openingNote(), label = "opening note")
-            if (shown > 0f) OpeningNote(Modifier.graphicsLayer { alpha = shown })
-        }
         // closing, the canvas fades away over its cell
         val picture = z.picture
         if (!z.opening && picture != null) {
@@ -188,44 +157,6 @@ private fun Modifier.zoomed(from: Offset, to: Place): Modifier = graphicsLayer {
     translationY = to.centre.y - from.y
 }
 
-/**
- * What a big artwork shows while its canvas is still being made, over the grown artwork: a ring
- * turning, and "Opening…" under it (as the gallery says of an artwork slow to be read). White
- * on a dimmed picture, whichever interface is on: it is the artwork's picture it is over.
- */
-@Composable
-private fun OpeningNote(modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxSize().background(Color(0x66000000)), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            OpeningRing()
-            Spacer(Modifier.height(12.dp))
-            Text("Opening…", color = Color.White, fontSize = 15.sp)
-        }
-    }
-}
-
-/** A white ring with a gap, turning once every 0.9 s. */
-@Composable
-private fun OpeningRing() {
-    val turn = rememberInfiniteTransition(label = "opening ring")
-    val angle by turn.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "opening ring angle")
-    Canvas(Modifier.size(34.dp)) {
-        val width = 3.dp.toPx()
-        drawArc(
-            color = Color.White,
-            startAngle = angle - 90f,
-            sweepAngle = 270f,
-            useCenter = false,
-            topLeft = Offset(width / 2f, width / 2f),
-            size = Size(size.width - width, size.height - width),
-            style = Stroke(width = width, cap = StrokeCap.Round),
-        )
-    }
-}
-
 /** How much of the opening zoom's end the gallery fades over, and how much of the closing zoom's start the canvas does. */
 private const val OPEN_FADE = 0.35f
 private const val CLOSE_FADE = 0.3f
-
-/** How long the grown artwork waits for its canvas, the zoom over, before it says it is opening, milliseconds. */
-private const val OPENING_NOTE_AFTER_MS = 150L

@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 /// Whether strokes are measured: always in the app; in the tests (many run at once, and the probe
 /// is one for the process) only when `PROCRAFT_LATENCY_PROBE` is set, for a run that looks at it alone.
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     #[cfg(not(test))]
     {
         true
@@ -77,17 +77,17 @@ pub(crate) fn uptime_ms() -> f64 {
 
 /// A series of times, milliseconds.
 #[derive(Default)]
-struct Series(Vec<f32>);
+pub(crate) struct Series(Vec<f32>);
 
 impl Series {
-    fn add(&mut self, ms: f32) {
+    pub(crate) fn add(&mut self, ms: f32) {
         if ms.is_finite() && self.0.len() < MOST_KEPT {
             self.0.push(ms);
         }
     }
 
     /// `median/90th percentile/most`, or `-` for none.
-    fn summary(&mut self) -> String {
+    pub(crate) fn summary(&mut self) -> String {
         if self.0.is_empty() {
             return "-".to_owned();
         }

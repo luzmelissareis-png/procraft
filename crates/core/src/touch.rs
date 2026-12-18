@@ -1110,6 +1110,8 @@ impl CanvasSession {
     /// A pointer goes down on the canvas, taken as a touch.
     fn touch_down_now(&self, id: u64, kind: PointerKind, samples: Vec<PenSample>) -> Vec<TouchCommand> {
         let Some(first) = last_of(&samples).copied() else { return Vec::new() };
+        // (the autosave waits for the canvas to be left alone: gesture_log.rs)
+        crate::gesture_log::touched();
         let mut out = Vec::new();
         let mut t = self.touches();
         let hooks;
@@ -1173,6 +1175,10 @@ impl CanvasSession {
         {
             t = self.hand_aside(t, Some(id), &mut out);
         }
+        if t.down.len() == 1 {
+            // (a gesture the probe still has open went on without its lifts being seen: it ends here)
+            crate::gesture_log::ended();
+        }
         if t.down.len() == 1 && t.panel_open && !pinned {
             Self::wait_for_panel(&mut t, kind, first, samples);
         } else if t.down.len() == 1 {
@@ -1186,6 +1192,11 @@ impl CanvasSession {
     /// Pointers down move together, as one input event has them: the view goes by all of them at
     /// once, never by a spread that only some of them have got to.
     pub fn touch_moves(&self, moves: Vec<TouchMove>) -> Vec<TouchCommand> {
+        crate::gesture_log::touched();
+        // (the gesture probe, gesture_log.rs: when the input was handed over, the newest event's own stamp)
+        let handed = crate::latency::uptime_ms();
+        let handed_at = std::time::Instant::now();
+        let newest = moves.iter().filter_map(|m| m.samples.last()).map(|s| s.time_ms).fold(0.0_f64, f64::max);
         let mut out = Vec::new();
         // the last that counts: a resting finger the pen put aside moves in the event too
         let last = {
@@ -1196,7 +1207,14 @@ impl CanvasSession {
             self.touches().more_to_come = i < last;
             out.extend(self.touch_move(step.id, step.samples));
         }
-        self.touches().more_to_come = false;
+        let in_gesture = {
+            let mut t = self.touches();
+            t.more_to_come = false;
+            t.mode == Mode::Gesture
+        };
+        if in_gesture {
+            crate::gesture_log::batch(newest, handed, handed_at.elapsed());
+        }
         out
     }
 
@@ -2044,7 +2062,13 @@ impl CanvasSession {
             // the view they begin from; a quick spread goes back only from the canvas the quick
             // pinch before it fitted (not once something else has moved the view, or changed the
             // canvas or the window)
-            t.gesture_view = self.shared.lock().view;
+            let (view, canvas) = {
+                let st = self.shared.lock();
+                (st.view, (st.doc.width(), st.doc.height()))
+            };
+            t.gesture_view = view;
+            // (the gesture probe: one line in the log for each gesture, see gesture_log.rs)
+            crate::gesture_log::began(now, canvas);
             t.fit_return = t.fit_return.filter(|back| self.fit_return_holds(back));
         }
         t.mode = Mode::Gesture;
@@ -2077,6 +2101,7 @@ impl CanvasSession {
     }
 
     fn lifted(&self, id: u64, samples: Vec<PenSample>, cancelled: bool) -> Vec<TouchCommand> {
+        crate::gesture_log::touched();
         let mut out = Vec::new();
         let mut t = self.touches();
         // the pen touching at no pressure, taken back: it hovers no more
@@ -2206,6 +2231,9 @@ impl CanvasSession {
             return out;
         }
         let mode = t.mode;
+        if mode == Mode::Gesture {
+            crate::gesture_log::ended();
+        }
         t.mode = Mode::None;
         t.hold_due = None;
         t.quickshape_due = None;
@@ -2737,6 +2765,8 @@ impl CanvasSession {
         // from where they are when it starts, so it doesn't jump
         if t.view_moving {
             self.view_gesture(lx, ly, x - lx, y - ly, scale, turn);
+            // (the gesture probe: the canvas has this step; the next frame draws it)
+            crate::gesture_log::view_stepped(ms);
         }
         true
     }

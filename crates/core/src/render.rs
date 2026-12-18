@@ -184,13 +184,16 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
         };
         let acquired = acquiring.elapsed();
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let (drawn, newest, started_ms, interval, render) = {
+        let (drawn, newest, moved, started_ms, interval, render) = {
             let mut guard = shared.lock();
             let st = &mut *guard;
             let held = Instant::now();
             // (for the latency probe: latency.rs)
             let started_ms = crate::latency::uptime_ms();
             let newest = crate::latency::newest_event();
+            // (and for the gesture probe: the newest step of two fingers the view has taken, which
+            // this frame draws)
+            let moved = crate::gesture_log::newest_step();
             // the window changed size while the image was awaited (the device turned): the view is
             // already for the new size, so this image is let go and the surface configured again
             if st.window_size != size {
@@ -218,11 +221,11 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
             // whoever waited on the lock meanwhile (a touch) has it next, before this thread's
             // next frame
             parking_lot::MutexGuard::unlock_fair(guard);
-            (drawn, newest, started_ms, interval, render)
+            (drawn, newest, moved, started_ms, interval, render)
         };
         let presenting = Instant::now();
         queue.present(frame);
-        crate::latency::frame(crate::latency::Frame {
+        let told = crate::latency::Frame {
             newest,
             started: started_ms,
             acquire: acquired,
@@ -230,7 +233,9 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
             present: presenting.elapsed(),
             interval,
             render,
-        });
+        };
+        crate::latency::frame(told);
+        crate::gesture_log::frame(told, moved);
         showing.shown();
         if !std::mem::replace(&mut pipelines_kept, true) {
             keep_pipelines(&shared);

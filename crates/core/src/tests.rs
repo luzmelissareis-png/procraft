@@ -5,7 +5,7 @@ use procraft_gpu::Gpu;
 
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
 
-fn sample(x: f32, y: f32, t: f64) -> PenSample {
+pub(crate) fn sample(x: f32, y: f32, t: f64) -> PenSample {
     PenSample { x, y, pressure: 1.0, tilt: 0.0, orientation: 0.0, time_ms: t, roll: 0.0 }
 }
 
@@ -377,7 +377,7 @@ fn stroke_frames_with_and_without_caches() {
 }
 
 /// A session on a headless GPU with a `window` × `window` "screen", or `None` without a GPU.
-fn session(canvas: u32, window: u32) -> Option<std::sync::Arc<CanvasSession>> {
+pub(crate) fn session(canvas: u32, window: u32) -> Option<std::sync::Arc<CanvasSession>> {
     let gpu = match Gpu::headless() {
         Ok(g) => g,
         Err(e) => {
@@ -404,7 +404,7 @@ fn no_streamline(s: &CanvasSession) {
 }
 
 /// Renders what is queued and returns the composite's pixel at canvas (x, y).
-fn pixel(s: &CanvasSession, x: u32, y: u32) -> [u8; 4] {
+pub(crate) fn pixel(s: &CanvasSession, x: u32, y: u32) -> [u8; 4] {
     let mut guard = s.shared.lock();
     let st = &mut *guard;
     let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
@@ -442,7 +442,8 @@ fn frames_are_spaced_by_the_screens_fastest_refresh() {
 /// alone. `FRAME_COST_WINDOW` (1340x800, a small tablet's), `FRAME_COST_SCALE` (pixels a point,
 /// 1.5), `FRAME_COST_SIDE` (the canvas, 2048 square) and `FRAME_COST_LAYERS` (6) set the scene;
 /// `FRAME_COST_BRUSHES` (names, `,` between), `FRAME_COST_SIZE` (0.3) and `FRAME_COST_TOOL`
-/// (`smudge`) the strokes; `FRAME_COST_WEAK=1` takes the GPU for a weak one. Run on a device with
+/// (`smudge`) the strokes; `FRAME_COST_WEAK=1` takes the GPU for a weak one; `FRAME_COST_VIEW_ONLY=1`
+/// stops after the view's moves (still, panned, turned, zoomed). Run on a device with
 /// `--ignored --nocapture`.
 #[test]
 #[ignore]
@@ -588,12 +589,37 @@ fn frame_cost() {
         }
     };
     let fitted = |s: &CanvasSession| s.shared.lock().view = Some(View::fit((side, side), (width, height)));
+    // turned back and forth about the middle of the window, a degree and a bit a frame, and zoomed in
+    // and out about it, two in a hundred a frame (what two fingers do to the view)
+    let middle = procraft_engine::geom::Vec2::new(width as f32 / 2.0, height as f32 / 2.0);
+    let turn = |i: usize| {
+        let mut st = s.shared.lock();
+        let step = if (i / 40).is_multiple_of(2) { 0.02 } else { -0.02 };
+        if let Some(v) = st.view.as_mut() {
+            v.gesture(middle, procraft_engine::geom::Vec2::ZERO, 1.0, step);
+        }
+    };
+    let zoom = |i: usize| {
+        let mut st = s.shared.lock();
+        let scale = if (i / 40).is_multiple_of(2) { 1.02 } else { 1.0 / 1.02 };
+        if let Some(v) = st.view.as_mut() {
+            v.gesture(middle, procraft_engine::geom::Vec2::ZERO, scale, 0.0);
+        }
+    };
     for on in [false, true] {
         glass(on);
         let with = if on { "glass" } else { "no glass" };
         case(&format!("still, {with}"), &still);
         case(&format!("panning, {with}"), &pan);
         fitted(&s);
+        case(&format!("turning, {with}"), &turn);
+        fitted(&s);
+        case(&format!("zooming, {with}"), &zoom);
+        fitted(&s);
+    }
+    // only what the view's moves cost (FRAME_COST_VIEW_ONLY=1): not the strokes after them
+    if env("FRAME_COST_VIEW_ONLY", "0") == "1" {
+        return;
     }
     // a stroke going on across the middle of the canvas: two pen events a frame (a 240 Hz pen, 120
     // frames a second)

@@ -34,6 +34,7 @@ mod crop_edit;
 mod device;
 mod frame;
 mod gallery;
+mod gesture_log;
 mod gestures;
 mod gradients;
 mod grain_store;
@@ -1309,16 +1310,20 @@ impl Shared {
     /// the log with what held it (the app's own thread waiting that long freezes the interface).
     #[cold]
     fn wait_for(&self, at: &'static std::panic::Location<'static>) -> parking_lot::MutexGuard<'_, State> {
+        let began = std::time::Instant::now();
         if let Some(guard) = self.state.try_lock_for(held::LONG_WAIT) {
+            // a wait of some length is noted for the gesture probe's lines (gesture_log.rs); the
+            // record still names what held the canvas, as the one that has it now has not noted
+            // itself yet
+            let waited = began.elapsed();
+            if waited >= gesture_log::SLOW_WAIT {
+                gesture_log::waited(format!("{} at {}", held::thread_name(), held::place(at)), self.holder.said(), waited);
+            }
             return guard;
         }
         let waiter = held::thread_name();
-        log::warn!(
-            "{waiter} has waited {} ms for the canvas at {}: {}",
-            held::LONG_WAIT.as_millis(),
-            held::place(at),
-            self.holder.said()
-        );
+        let held_by = self.holder.said();
+        log::warn!("{waiter} has waited {} ms for the canvas at {}: {held_by}", held::LONG_WAIT.as_millis(), held::place(at));
         let started = std::time::Instant::now();
         let guard = self.state.lock();
         log::warn!(
@@ -1326,6 +1331,7 @@ impl Shared {
             held::place(at),
             (started.elapsed() + held::LONG_WAIT).as_millis()
         );
+        gesture_log::waited_said(format!("{waiter} at {}", held::place(at)), held_by, began.elapsed());
         guard
     }
 
@@ -1502,14 +1508,13 @@ impl Shared {
                 // the canvas made while the first layers are read (its textures take a while); if
                 // it can't be, the readers stop at their next layer, nothing taking what they read
                 let began = std::time::Instant::now();
-                let mut c = Canvas::unfilled(&gpu, &doc)?;
+                // the first layer that goes up has its texture made now, not once it is read: the
+                // texture (381 MiB on a 10000 x 10000 canvas) takes a while, the reading longer.
+                // It is made beside the canvas's own big textures, which took the phone as long
+                // each, one after the other
+                let mut c = Canvas::unfilled_with(&gpu, &doc, ids.get(first_resident).copied())?;
                 let textures_took = began.elapsed();
                 c.set_resident_budget(budget);
-                // the first layer that goes up has its texture made now, not once it is read: the
-                // texture (381 MiB on a 10000 x 10000 canvas) takes a while, the reading longer
-                if let Some(first) = ids.get(first_resident) {
-                    c.make_layer_texture(&gpu, *first);
-                }
                 let mut waiting = std::collections::BTreeMap::new();
                 let mut at = 0;
                 let mut unread = Vec::new();
@@ -2156,6 +2161,7 @@ impl CanvasSession {
     /// The stroke ends (the pen or finger lifted) after `samples`.
     pub fn stroke_end(&self, samples: Vec<PenSample>) {
         latency::ended();
+        gesture_log::stroke_ended();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.airbrush = None;

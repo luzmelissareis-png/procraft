@@ -1403,6 +1403,41 @@ fn a_layer_texture_made_ahead_takes_a_painted_box_as_one_the_upload_makes() {
 }
 
 #[test]
+fn a_canvas_made_with_its_first_layer_has_that_texture_as_one_made_ahead_does() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let (w, h) = (40u32, 30u32);
+    let doc = Document::new(w, h);
+    let layer = doc.current();
+    let mut picture = vec![0u8; (w * h * 4) as usize];
+    for y in 8..20u32 {
+        for x in 5..31u32 {
+            let i = ((y * w + x) * 4) as usize;
+            picture[i..i + 4].copy_from_slice(&[200, 90, 40, 255]);
+        }
+    }
+    let painted = Some(procraft_engine::geom::IRect::new(5, 8, 31, 20));
+    // the texture made with the canvas (beside its own big ones): clear, then as sent
+    let mut together = Canvas::unfilled_with(&gpu, &doc, Some(layer)).unwrap();
+    assert!(together.read_layer(&gpu, layer).unwrap().iter().all(|b| *b == 0), "clear");
+    together.make_layer_texture(&gpu, layer);
+    together.upload_layer_painted(&gpu, layer, &picture, painted).unwrap();
+    assert_eq!(together.read_layer(&gpu, layer).unwrap(), picture);
+    // and it draws as the other way's does
+    let mut apart = Canvas::unfilled(&gpu, &doc).unwrap();
+    apart.make_layer_texture(&gpu, layer);
+    apart.upload_layer_painted(&gpu, layer, &picture, painted).unwrap();
+    let mut doc = doc;
+    together.render(&gpu, &mut doc, None);
+    apart.render(&gpu, &mut doc, None);
+    assert_eq!(together.read_composite(&gpu).unwrap(), apart.read_composite(&gpu).unwrap());
+    // no first layer: none made, as `unfilled`
+    let mut none = Canvas::unfilled_with(&gpu, &doc, None).unwrap();
+    none.fill_rest(&gpu, &doc);
+    assert!(none.read_layer(&gpu, layer).unwrap().iter().all(|b| *b == 0));
+}
+
+#[test]
 fn a_narrow_blur_is_a_gaussian_of_every_pixel_either_side() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);

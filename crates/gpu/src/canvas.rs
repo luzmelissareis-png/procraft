@@ -2445,7 +2445,14 @@ impl Canvas {
     /// instead, so that a canvas of many layers never holds a texture for every one at once.
     /// [`Canvas::fill_rest`] ends it.
     pub fn unfilled(gpu: &Gpu, doc: &Document) -> Result<Canvas, GpuError> {
-        Canvas::make(gpu, doc, None, true)
+        Canvas::make(gpu, doc, None, true, None)
+    }
+
+    /// [`Canvas::unfilled`] with layer `first`'s texture (clear) made as well, at the same time as
+    /// the canvas's own: on a 10000 x 10000 canvas each of the three takes a phone's GPU memory a
+    /// few hundred milliseconds, one after the other when made one after the other.
+    pub fn unfilled_with(gpu: &Gpu, doc: &Document, first: Option<LayerId>) -> Result<Canvas, GpuError> {
+        Canvas::make(gpu, doc, None, true, first)
     }
 
     /// Makes the textures of the layers that have none and aren't parked (clear).
@@ -2458,12 +2465,18 @@ impl Canvas {
     /// with other canvases its size, one stroke open among them at a time), and makes its shape
     /// and grain images only once something wants them.
     pub fn for_drawn_strokes(gpu: &Gpu, doc: &Document, stroke: &SharedStroke) -> Result<Canvas, GpuError> {
-        let mut canvas = Canvas::make(gpu, doc, Some(stroke), false)?;
+        let mut canvas = Canvas::make(gpu, doc, Some(stroke), false, None)?;
         canvas.fill_rest(gpu, doc);
         Ok(canvas)
     }
 
-    fn make(gpu: &Gpu, doc: &Document, stroke: Option<&SharedStroke>, images: bool) -> Result<Canvas, GpuError> {
+    fn make(
+        gpu: &Gpu,
+        doc: &Document,
+        stroke: Option<&SharedStroke>,
+        images: bool,
+        first_layer: Option<LayerId>,
+    ) -> Result<Canvas, GpuError> {
         let (width, height) = (doc.width(), doc.height());
         let max = gpu.max_texture_size();
         if width > max || height > max {
@@ -2472,15 +2485,29 @@ impl Canvas {
         let device = &gpu.device;
         let pipelines = gpu.canvas_pipelines();
         let fits = stroke.filter(|s| (s.texture.width(), s.texture.height()) == (width, height));
-        let (stroke_texture, stroke_view) = match fits {
-            Some(s) => (s.texture.clone(), s.view.clone()),
-            None => {
-                let t = texture(device, "stroke", width, height, STROKE_FORMAT);
-                let v = t.create_view(&wgpu::TextureViewDescriptor::default());
-                (t, v)
-            }
-        };
-        let composite = texture(device, "composite", width, height, LAYER_FORMAT);
+        // the big textures (on 10000 x 10000: the stroke's 762 MiB, the composite's and a layer's
+        // 381 MiB) took a phone 425, 372 and 966 ms of GPU memory one after the other: they are
+        // made beside each other, each by a thread that looks at what its own making goes wrong
+        // with (an out-of-memory error is the thread's own: see [`Gpu::checked`])
+        let made = |label: &'static str, format| gpu.checked(|| texture(device, label, width, height, format));
+        let (stroke_made, composite, first_texture) = std::thread::scope(|scope| {
+            let join = |h: std::thread::ScopedJoinHandle<'_, Result<wgpu::Texture, GpuError>>| {
+                h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            };
+            let composite = scope.spawn(move || made("composite", LAYER_FORMAT));
+            let first = first_layer.map(|_| scope.spawn(move || made("layer", LAYER_FORMAT)));
+            let stroke = match fits {
+                Some(s) => Ok((s.texture.clone(), s.view.clone())),
+                None => made("stroke", STROKE_FORMAT).map(|t| {
+                    let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+                    (t, v)
+                }),
+            };
+            (stroke, join(composite), first.map(join))
+        });
+        let (stroke_texture, stroke_view) = stroke_made?;
+        let composite = composite?;
+        let first_texture = first_texture.transpose()?;
         let composite_view = composite.create_view(&wgpu::TextureViewDescriptor::default());
         let (shape_images, grain_images) =
             if images { (textures::shapes(), textures::grains()) } else { (Vec::new(), Vec::new()) };
@@ -2542,7 +2569,14 @@ impl Canvas {
             height,
             pipelines,
             screen: ScreenPipelines::default(),
-            layers: HashMap::new(),
+            layers: first_layer
+                .zip(first_texture)
+                .map(|(id, texture)| {
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    (id, LayerGpu { texture, view })
+                })
+                .into_iter()
+                .collect(),
             stroke: stroke_texture,
             stroke_view,
             tip: None,
@@ -9317,6 +9351,25 @@ impl Canvas {
         Ok(start_reading(gpu, &layer.texture, self.width, self.height))
     }
 
+    /// [`Canvas::start_reading_layer`] into `space`, made ahead (a buffer the size of a big layer
+    /// takes long enough to make that it is better made where nothing waits on it). A layer parked
+    /// (kept compressed, with no texture) is read as it is, and `space` let go.
+    pub fn start_reading_layer_into(
+        &self,
+        gpu: &Gpu,
+        id: LayerId,
+        space: ReadbackSpace,
+    ) -> Result<Readback, GpuError> {
+        if self.parked.contains_key(&id) && !self.layers.contains_key(&id) {
+            return self.read_layer(gpu, id).map(Readback::Ready);
+        }
+        let layer = self.layers.get(&id).ok_or_else(|| GpuError::Readback(format!("no layer {id:?}")))?;
+        if (space.width, space.height) != (self.width, self.height) {
+            return Err(GpuError::Readback("the room made for a layer is not its size".to_owned()));
+        }
+        Ok(start_reading_part_into(gpu, &layer.texture, IRect::from_size(self.width, self.height), space.buffer))
+    }
+
     /// Starts reading the composite back as it would be without the layers `left_out`, as
     /// [`Canvas::read_composite_without`] does: see [`Readback`].
     pub fn start_reading_composite_without(&mut self, gpu: &Gpu, doc: &mut Document, left_out: &[LayerId]) -> Readback {
@@ -12084,13 +12137,41 @@ pub fn start_reading(gpu: &Gpu, texture: &wgpu::Texture, width: u32, height: u32
     start_reading_part(gpu, texture, IRect::from_size(width, height))
 }
 
-/// [`start_reading`] for the pixels inside `rect` (on the texture, not empty) only.
-fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readback {
-    let (width, height) = (rect.width(), rect.height());
+/// A row's bytes, and as a copy back from the GPU pads it, and the bytes the buffer needs for
+/// `width` x `height` pixels.
+fn readback_size(width: u32, height: u32) -> (usize, usize, u64) {
     let row = width as usize * 4;
     let padded = row.div_ceil(256) * 256;
-    let size = (padded * height as usize) as u64;
+    (row, padded, (padded * height as usize) as u64)
+}
+
+/// Room to read a layer's pixels back into, made ahead of the read: see
+/// [`Canvas::start_reading_layer_into`].
+pub struct ReadbackSpace {
+    buffer: wgpu::Buffer,
+    width: u32,
+    height: u32,
+}
+
+impl ReadbackSpace {
+    /// Room for `width` x `height` pixels (a buffer kept from an earlier read if it is big enough).
+    pub fn new(gpu: &Gpu, width: u32, height: u32) -> ReadbackSpace {
+        let (_, _, size) = readback_size(width, height);
+        ReadbackSpace { buffer: gpu.readback_buffer(size), width, height }
+    }
+}
+
+/// [`start_reading`] for the pixels inside `rect` (on the texture, not empty) only.
+fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readback {
+    let (_, _, size) = readback_size(rect.width(), rect.height());
     let buffer = gpu.readback_buffer(size);
+    start_reading_part_into(gpu, texture, rect, buffer)
+}
+
+/// [`start_reading_part`] into `buffer`, one of the size [`readback_size`] says or more.
+fn start_reading_part_into(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect, buffer: wgpu::Buffer) -> Readback {
+    let (width, height) = (rect.width(), rect.height());
+    let (row, padded, size) = readback_size(width, height);
     // a texture there was no memory for (or one its device let go) copies nothing, and the buffer
     // would give back what it held before, another layer's pixels perhaps: the read fails instead
     let invalid = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
